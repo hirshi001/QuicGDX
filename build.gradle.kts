@@ -1,0 +1,76 @@
+// Shared configuration for every QuicGdx module. Module build files only
+// declare their Java level and dependencies.
+
+// Java language level per module. Client-side modules stay on Java 8 so they
+// work with GWT, Android and RoboVM, like libGDX itself.
+val javaRelease = mapOf(
+    "core" to 8,
+    "ngtcp2" to 8,
+    "transport" to 8,
+    "quicengine" to 8,
+    "webtransport" to 8,
+    "client" to 8,
+    "web" to 8,
+    "gwt" to 8,
+    "teavm" to 11,
+    "server" to 17,
+)
+
+// Modules whose sources must ship inside the main jar, because the GWT
+// compiler translates Java source, not bytecode.
+val gwtSourceModules = setOf("core", "web", "gwt")
+
+subprojects {
+    apply(plugin = "java-library")
+    apply(plugin = "maven-publish")
+
+    val libs = rootProject.extensions.getByType<VersionCatalogsExtension>().named("libs")
+
+    extensions.configure<BasePluginExtension> {
+        archivesName = "quicgdx-${project.name}"
+    }
+
+    extensions.configure<JavaPluginExtension> {
+        withSourcesJar()
+        withJavadocJar()
+    }
+
+    tasks.withType<JavaCompile>().configureEach {
+        options.encoding = "UTF-8"
+        options.release = javaRelease.getValue(project.name)
+        // -options: newer JDKs warn that release 8 is deprecated.
+        options.compilerArgs.addAll(listOf("-Xlint:all", "-Xlint:-options"))
+    }
+
+    tasks.withType<Javadoc>().configureEach {
+        (options as StandardJavadocDocletOptions).addStringOption("Xdoclint:none", "-quiet")
+        // javadoc errors out on a module that has no classes yet.
+        onlyIf { task -> (task as Javadoc).source.files.any { it.name != "package-info.java" } }
+    }
+
+    if (project.name in gwtSourceModules) {
+        tasks.named<Jar>("jar") {
+            from(project.extensions.getByType<SourceSetContainer>()["main"].allJava)
+            duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+        }
+    }
+
+    dependencies {
+        "testImplementation"(platform(libs.findLibrary("junit-bom").get()))
+        "testImplementation"(libs.findLibrary("junit-jupiter").get())
+        "testRuntimeOnly"(libs.findLibrary("junit-platform-launcher").get())
+    }
+
+    tasks.withType<Test>().configureEach {
+        useJUnitPlatform()
+    }
+
+    extensions.configure<PublishingExtension> {
+        publications {
+            create<MavenPublication>("maven") {
+                artifactId = "quicgdx-${project.name}"
+                from(components["java"])
+            }
+        }
+    }
+}

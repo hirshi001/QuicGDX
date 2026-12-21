@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>QuicGdx WebTransport browser test</title>
+<style>body { font: 14px monospace; white-space: pre-wrap; }</style>
+</head>
+<body>
+<script>
+const PORT = __PORT__;
+const HASH = new Uint8Array([__HASH__]);
+const encode = text => new TextEncoder().encode(text);
+const decode = bytes => new TextDecoder().decode(bytes);
+
+async function log (line) {
+	document.body.append(line + '\n');
+	try { await fetch('/log', {method: 'POST', body: line}); } catch (e) {}
+}
+
+function within (promise, what, millis = 5000) {
+	return Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(what + ' timed out')), millis))]);
+}
+
+async function readAll (readable) {
+	const reader = readable.getReader();
+	const chunks = [];
+	let total = 0;
+	for (;;) {
+		const {value, done} = await reader.read();
+		if (done) break;
+		chunks.push(value);
+		total += value.length;
+	}
+	const all = new Uint8Array(total);
+	let at = 0;
+	for (const chunk of chunks) { all.set(chunk, at); at += chunk.length; }
+	return all;
+}
+
+async function step (name, body) {
+	try {
+		const detail = await within(body(), name, 10000);
+		await log('PASS ' + name + (detail ? ' (' + detail + ')' : ''));
+		return true;
+	} catch (e) {
+		await log('FAIL ' + name + ': ' + e);
+		return false;
+	}
+}
+
+async function run () {
+	await log('browser: ' + navigator.userAgent);
+	if (typeof WebTransport === 'undefined') { await log('FAIL this browser has no WebTransport'); await log('DONE'); return; }
+
+	let transport;
+	if (!await step('session opens', async () => {
+		transport = new WebTransport('https://127.0.0.1:' + PORT + '/test?from=browser',
+			{serverCertificateHashes: [{algorithm: 'sha-256', value: HASH}]});
+		await transport.ready;
+	})) { await log('DONE'); return; }
+	const closed = transport.closed.then(info => 'code ' + info.closeCode + ', reason "' + info.reason + '"',
+		error => { throw error; });
+	closed.catch(() => {});
+
+	await step('stream opened by the server arrives', async () => {
+		const reader = transport.incomingUnidirectionalStreams.getReader();
+		const {value: stream} = await reader.read();
+		reader.releaseLock();
+		const text = decode(await readAll(stream));
+		if (text !== 'welcome') throw new Error('got "' + text + '"');
+	});
+
+	await step('two-way stream echoes', async () => {
+		const stream = await transport.createBidirectionalStream();
+		const writer = stream.writable.getWriter();
+		await writer.write(encode('hello from the browser'));
+		await writer.close();
+		const text = decode(await readAll(stream.readable));
+		if (text !== 'hello from the browser') throw new Error('got "' + text + '"');
+	});
+
+	const datagramReader = transport.datagrams.readable.getReader();
+	const datagramWriter = transport.datagrams.writable.getWriter();
+	await step('datagram echoes', async () => {
+		await datagramWriter.write(encode('datagram'));
+		const {value} = await datagramReader.read();
+		if (decode(value) !== 'datagram') throw new Error('got "' + decode(value) + '"');
+	});
+
+	await step('one-way stream to the server arrives', async () => {
+		const stream = await transport.createUnidirectionalStream();
+		const writer = stream.getWriter();
+		await writer.write(new Uint8Array(12345));
+		await writer.close();
+		const {value} = await datagramReader.read();
+		if (decode(value) !== 'uni:12345') throw new Error('got "' + decode(value) + '"');
+	});
+
+	await step('two megabytes echo intact', async () => {
+		const payload = new Uint8Array(2 * 1024 * 1024);
+		for (let i = 0; i < payload.length; i++) payload[i] = (i * 31 + (i >> 8)) & 0xFF;
+		const stream = await transport.createBidirectionalStream();
+		const writer = stream.writable.getWriter();
+		const writing = writer.write(payload).then(() => writer.close());
+		const echoed = await readAll(stream.readable);
+		await writing;
+		if (echoed.length !== payload.length) throw new Error('got ' + echoed.length + ' bytes');
+		for (let i = 0; i < payload.length; i++) if (echoed[i] !== payload[i]) throw new Error('differs at byte ' + i);
+	});
+
+	await step('several streams at once', async () => {
+		const results = await Promise.all([...Array(20).keys()].map(async i => {
+			const stream = await transport.createBidirectionalStream();
+			const writer = stream.writable.getWriter();
+			await writer.write(encode('stream ' + i));
+			await writer.close();
+			return decode(await readAll(stream.readable)) === 'stream ' + i;
+		}));
+		if (!results.every(ok => ok)) throw new Error('some echoes were wrong');
+	});
+
+	await step('stream reset by the browser does no harm', async () => {
+		const stream = await transport.createBidirectionalStream();
+		const writer = stream.writable.getWriter();
+		await writer.write(encode('about to be abandoned'));
+		await writer.abort('test');
+		await stream.readable.cancel('test').catch(() => {});
+		// The session must still work afterwards.
+		await datagramWriter.write(encode('still here'));
+		const {value} = await datagramReader.read();
+		if (decode(value) !== 'still here') throw new Error('got "' + decode(value) + '"');
+	});
+
+	await step('server closes the session with a code and reason', async () => {
+		const stream = await transport.createBidirectionalStream();
+		const writer = stream.writable.getWriter();
+		writer.write(encode('close me')).catch(() => {});
+		const how = await closed;
+		if (how !== 'code 42, reason "bye from server"') throw new Error('closed with ' + how);
+		return how;
+	});
+
+	await step('browser closes a second session with a code and reason', async () => {
+		const second = new WebTransport('https://127.0.0.1:' + PORT + '/second',
+			{serverCertificateHashes: [{algorithm: 'sha-256', value: HASH}]});
+		await second.ready;
+		second.close({closeCode: 7, reason: 'bye from browser'});
+		await second.closed;
+	});
+
+	await log('DONE');
+}
+run();
+</script>
+</body>
+</html>

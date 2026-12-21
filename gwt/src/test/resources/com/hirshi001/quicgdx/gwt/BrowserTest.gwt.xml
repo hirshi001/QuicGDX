@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<module rename-to="browsertest">
+    <inherits name="com.hirshi001.quicgdx.gwt.QuicGdxGwt"/>
+    <entry-point class="com.hirshi001.quicgdx.gwt.GwtBrowserTest"/>
+    <!-- One version of the page, for the browsers that have WebTransport, is enough. -->
+    <set-property name="user.agent" value="safari"/>
+    <collapse-all-properties/>
+</module>
