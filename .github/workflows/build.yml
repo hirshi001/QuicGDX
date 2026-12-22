@@ -62,6 +62,38 @@ jobs:
             */build/test-results
           if-no-files-found: ignore
 
+  # The browser clients' test pages, compiled by TeaVM and by GWT, run in headless Chrome against a real server.
+  browser:
+    name: Chrome (${{ matrix.backend }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [teavm, gwt]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache OpenSSL
+        uses: actions/cache@v4
+        with:
+          path: |
+            ngtcp2/build/openssl-libs
+            .gradle/downloads
+          key: openssl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ngtcp2/build.gradle.kts') }}
+
+      - name: Run the test page
+        run: |
+          google-chrome --version
+          scripts/browser-test.sh ${{ matrix.backend }}
+
   # Windows has neither perl nor make as OpenSSL's build wants them, so its natives are cross-compiled on Linux, as they
   # would be for a release, and then tested on Windows below.
   windows-natives:

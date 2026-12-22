@@ -159,6 +159,8 @@ val downloadOpenssl = registerDownload("Openssl", opensslVersion, opensslUrl, op
 
 val extractNgtcp2 by tasks.registering(Sync::class) {
     description = "Unpacks the ngtcp2 sources into the build directory."
+    // The tarball's task is not found through resources.gzip, so on a fresh checkout nothing would fetch it.
+    dependsOn(downloadNgtcp2)
     from(tarTree(resources.gzip(downloadNgtcp2.flatMap { it.destination })))
     into(layout.buildDirectory.dir("ngtcp2"))
     // Only the library and its OpenSSL glue are compiled: no examples or tests.
