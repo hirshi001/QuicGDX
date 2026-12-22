@@ -51,7 +51,7 @@ public final class ShardedQuicServer implements Disposable {
 
 	// What a shard's engine is made from.
 	/** A copy of what the server was made with, which shards added later are made with too. */
-	private final QuicServerConfig config;
+	private final ShardedQuicServerConfig config;
 
 	/** Guards changes to which shards there are. Never held while waiting for a thread. */
 	private final Object shardLock = new Object();
@@ -72,7 +72,9 @@ public final class ShardedQuicServer implements Disposable {
 	 * {@linkplain #start() started}.
 	 * @param shardCount how many threads to spread connections over, from 1 to {@link #MAX_SHARDS}. The number of
 	 *           processors is a reasonable most.
-	 * @throws IllegalArgumentException if the configuration has no certificate or private key
+	 * @param config a {@link ShardedQuicServerConfig} to say everything; a plain {@link QuicServerConfig} leaves what only
+	 *           a sharded server has as it is by default
+	 * @throws IllegalArgumentException if the configuration has no certificate or private key, or a value out of range
 	 */
 	public static ShardedQuicServer create (QuicServerConfig config, int shardCount) {
 		return new ShardedQuicServer(config, shardCount, new DefaultConnectionIdHandler());
@@ -84,8 +86,10 @@ public final class ShardedQuicServer implements Disposable {
 		return new ShardedQuicServer(config, shardCount, connectionIds);
 	}
 
-	private ShardedQuicServer (QuicServerConfig config, int shardCount, ConnectionIdHandler connectionIds) {
+	private ShardedQuicServer (QuicServerConfig given, int shardCount, ConnectionIdHandler connectionIds) {
 		checkCount(shardCount);
+		// A copy, so that what the caller does with theirs afterwards changes nothing here.
+		ShardedQuicServerConfig config = new ShardedQuicServerConfig(given);
 		if (config.certificateChainPem == null || config.privateKeyPem == null)
 			throw new IllegalArgumentException("A server needs a certificate and its private key");
 		if (config.maxPacketSize < 1200 || config.maxPacketSize > 65527)
@@ -98,7 +102,7 @@ public final class ShardedQuicServer implements Disposable {
 			throw new IllegalArgumentException("shardQueueSize must be from 1 to 1048576: " + config.shardQueueSize);
 
 		this.connectionIds = connectionIds;
-		this.config = new QuicServerConfig(config);
+		this.config = config;
 
 		// The socket, the shards and the threads are all made by start().
 		activeCount = shardCount;

@@ -117,7 +117,7 @@ class ShardedQuicServerTest {
 
 	/** Starts a server that echoes streams and datagrams, noting the thread of every call. */
 	private void start () {
-		QuicServerConfig config = new QuicServerConfig(0, certificate.certificatePem, certificate.privateKeyPem);
+		ShardedQuicServerConfig config = new ShardedQuicServerConfig(0, certificate.certificatePem, certificate.privateKeyPem);
 		config.bindAddress = "127.0.0.1";
 		config.receiveBatchSize = receiveBatchSize;
 		config.datagramPoolSize = datagramPoolSize;
@@ -474,11 +474,13 @@ class ShardedQuicServerTest {
 		second.dispose();
 
 		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(config, 0));
-		QuicServerConfig badBatch = new QuicServerConfig(config), badPacket = new QuicServerConfig(config);
+		ShardedQuicServerConfig badBatch = new ShardedQuicServerConfig(config);
+		// A plain configuration is taken too, and checked as far as it goes.
+		QuicServerConfig badPacket = new QuicServerConfig(config);
 		badBatch.receiveBatchSize = 0;
-		QuicServerConfig badPool = new QuicServerConfig(config);
+		ShardedQuicServerConfig badPool = new ShardedQuicServerConfig(config);
 		badPool.datagramPoolSize = 0;
-		QuicServerConfig badQueue = new QuicServerConfig(config);
+		ShardedQuicServerConfig badQueue = new ShardedQuicServerConfig(config);
 		badQueue.shardQueueSize = 0;
 		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(badQueue, 2));
 		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(badPool, 2));

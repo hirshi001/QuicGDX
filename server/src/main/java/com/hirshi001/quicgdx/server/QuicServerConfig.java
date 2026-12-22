@@ -1,6 +1,9 @@
 package com.hirshi001.quicgdx.server;
 
-/** How a {@link NativeQuicServer} is set up. Fields can be set directly. */
+/**
+ * How a {@link NativeQuicServer} is set up. Fields can be set directly. A {@link ShardedQuicServer} has more to set, in
+ * {@link ShardedQuicServerConfig}.
+ */
 public class QuicServerConfig {
 	/** The UDP port to listen on, or 0 for any free one, which {@link NativeQuicServer#port()} then reports. */
 	public int port;
@@ -32,30 +35,6 @@ public class QuicServerConfig {
 	 */
 	public int maxPacketSize = 1500;
 
-	/**
-	 * For a {@link ShardedQuicServer}: how many datagrams its socket's thread takes at a time before waking the shards
-	 * they are for. More means fewer wake-ups under load; a datagram waits no longer than it takes to read the rest of
-	 * its batch. From 1 to 1024.
-	 */
-	public int receiveBatchSize = 32;
-
-	/**
-	 * For a {@link ShardedQuicServer}: how many datagrams may be waiting for one shard, between the socket's thread
-	 * taking them and the shard's own thread reading them. Datagrams that arrive for a shard that is this far behind are
-	 * dropped, which QUIC recovers from as it does from loss on the network. A full queue holds this many times
-	 * {@link #maxPacketSize} bytes, about 12 MB a shard by default. From 1 to 1048576.
-	 */
-	public int shardQueueSize = 8192;
-
-	/**
-	 * For a {@link ShardedQuicServer}: how many emptied datagram buffers each shard keeps to be filled again, so that
-	 * none is made for a datagram while the shard keeps up. Each is {@link #maxPacketSize} bytes, so the default holds
-	 * about 1.5 MB a shard. A shard that falls further behind than this has new buffers made for it, and the extra ones
-	 * are let go once it has caught up. Rounded up to a power of two, and no more than {@link #shardQueueSize} are ever
-	 * of use. From 1 to 1048576.
-	 */
-	public int datagramPoolSize = 1024;
-
 	public QuicServerConfig () {
 	}
 
@@ -69,9 +48,6 @@ public class QuicServerConfig {
 		webTransport = other.webTransport;
 		idleTimeoutMillis = other.idleTimeoutMillis;
 		maxPacketSize = other.maxPacketSize;
-		receiveBatchSize = other.receiveBatchSize;
-		datagramPoolSize = other.datagramPoolSize;
-		shardQueueSize = other.shardQueueSize;
 	}
 
 	public QuicServerConfig (int port, String certificateChainPem, String privateKeyPem) {
