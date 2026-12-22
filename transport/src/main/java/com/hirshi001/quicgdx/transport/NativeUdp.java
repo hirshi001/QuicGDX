@@ -1,10 +1,12 @@
-package com.hirshi001.quicgdx.ngtcp2;
+package com.hirshi001.quicgdx.transport;
+
+import com.badlogic.gdx.jnigen.loader.SharedLibraryLoader;
 
 import java.nio.ByteBuffer;
 
 /**
  * Receives several UDP datagrams from a {@link java.nio.channels.DatagramChannel}'s socket with one call into native
- * code, and on Linux with one call into the kernel. The channel stays Java's to open, select on and close; only the
+ * code, and on Linux with one call into the kernel. The code is in this module's own native library, {@code quicgdx-transport}. The channel stays Java's to open, select on and close; only the
  * receiving is done here.
  * <p>
  * The caller must see to it that the channel is not closed while {@link #receive} runs: its file descriptor may be given
@@ -35,7 +37,7 @@ public final class NativeUdp {
 	public static synchronized int support () {
 		if (support < 0) {
 			try {
-				NativeLibrary.load();
+				new SharedLibraryLoader().load("quicgdx-transport");
 				support = nativeSupport();
 			} catch (Throwable ex) {
 				support = NONE;

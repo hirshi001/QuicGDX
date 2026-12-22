@@ -7,6 +7,8 @@ dependencies {
     implementation(libs.teavm.jso)
     // The natives the engine runs on, built for this machine by the ngtcp2 module.
     runtimeOnly(files("../ngtcp2/build/jnigen/libs/quicgdx-ngtcp2-natives-desktop.jar"))
+    // The transport's own natives, for receiving datagrams in batches.
+    runtimeOnly(files("../transport/build/jnigen/libs/quicgdx-transport-natives-desktop.jar"))
 
     teavmCompiler(libs.teavm.cli)
 }
@@ -22,7 +24,7 @@ tasks.withType<AbstractPublishToMaven>().configureEach {
 }
 
 val runtime = the<SourceSetContainer>()["main"].runtimeClasspath
-val natives = listOf(":ngtcp2:jnigenBuildHost", ":ngtcp2:jnigenPackageAllDesktop")
+val natives = listOf(":ngtcp2:jnigenBuildHost", ":ngtcp2:jnigenPackageAllDesktop", ":transport:jnigenBuildHost", ":transport:jnigenPackageAllDesktop")
 
 // Compiles the chat's browser client to JavaScript with TeaVM, and puts its page beside it.
 val chatPageDir = layout.buildDirectory.dir("chat-page")

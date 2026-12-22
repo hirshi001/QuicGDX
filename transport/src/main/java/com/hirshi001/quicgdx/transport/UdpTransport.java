@@ -14,7 +14,6 @@ import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 
 import com.badlogic.gdx.utils.GdxRuntimeException;
-import com.hirshi001.quicgdx.ngtcp2.NativeUdp;
 
 /**
  * A {@link DatagramTransport} over one UDP socket, using only the JDK. Peers are {@link InetSocketAddress}es.

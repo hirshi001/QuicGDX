@@ -68,6 +68,7 @@ subprojects {
         // The first test process to need a newly built native library copies it out of its jar to a shared place. Several
         // doing so at once leave a file that macOS refuses to load, so one module's tests go first, alone.
         if (project.name != "ngtcp2") mustRunAfter(":ngtcp2:test")
+        if (project.name != "ngtcp2" && project.name != "transport") mustRunAfter(":transport:test")
     }
 
     // Every jar carries the licence and the notices that must go with it.

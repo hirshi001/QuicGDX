@@ -324,14 +324,14 @@ class UdpTransportTest {
 
 	@Test
 	void nativeCodeIsUsedByItselfOnlyWhereItTakesABatchInOneCall () {
-		int support = com.hirshi001.quicgdx.ngtcp2.NativeUdp.support();
-		assertEquals(support == com.hirshi001.quicgdx.ngtcp2.NativeUdp.BATCHED, open().receivesNatively());
+		int support = NativeUdp.support();
+		assertEquals(support == NativeUdp.BATCHED, open().receivesNatively());
 		UdpTransport java = new UdpTransport(ANY_LOOPBACK_PORT, false);
 		opened.add(java);
 		assertTrue(!java.receivesNatively());
 		UdpTransport asked = new UdpTransport(ANY_LOOPBACK_PORT, true);
 		opened.add(asked);
-		assertEquals(support != com.hirshi001.quicgdx.ngtcp2.NativeUdp.NONE, asked.receivesNatively());
+		assertEquals(support != NativeUdp.NONE, asked.receivesNatively());
 	}
 
 	@Test
