@@ -297,10 +297,37 @@ class UdpTransportTest {
 
 	// --- Receiving batches through native code ---
 
+	/**
+	 * What native code is to offer on the system the tests run on. The natives are on the tests' classpath, so less than
+	 * this means the library was not built, could not be loaded, or does not do what it should.
+	 */
+	private static int expectedSupport () {
+		String os = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT);
+		if (os.contains("linux")) return NativeUdp.BATCHED;
+		if (os.contains("win")) return NativeUdp.NONE;
+		return NativeUdp.ONE_AT_A_TIME;
+	}
+
+	/**
+	 * Skips the test where there is no native receiving to test, which is Windows alone. Anywhere else a transport that
+	 * was asked to receive natively and does not is a failure, not a reason to skip.
+	 */
+	private static void requireNative (UdpTransport transport) {
+		org.junit.jupiter.api.Assumptions.assumeTrue(expectedSupport() != NativeUdp.NONE, "no native receiving on Windows");
+		assertTrue(transport.receivesNatively(), "the native library should receive on this system, and does not");
+	}
+
+	@Test
+	void theNativeLibraryLoadsAndOffersWhatThisSystemHas () {
+		assertEquals(expectedSupport(), NativeUdp.support());
+		// By default native code is used only where it takes a batch in one system call, which is Linux.
+		assertEquals(expectedSupport() == NativeUdp.BATCHED, open().receivesNatively());
+	}
+
 	private UdpTransport openNative () {
 		UdpTransport transport = new UdpTransport(ANY_LOOPBACK_PORT, true);
 		opened.add(transport);
-		org.junit.jupiter.api.Assumptions.assumeTrue(transport.receivesNatively(), "no native receiving on this system");
+		requireNative(transport);
 		return transport;
 	}
 
@@ -410,7 +437,7 @@ class UdpTransportTest {
 			org.junit.jupiter.api.Assumptions.assumeTrue(false, "no IPv6 on this machine");
 			return;
 		}
-		org.junit.jupiter.api.Assumptions.assumeTrue(receiver6.receivesNatively(), "no native receiving on this system");
+		requireNative(receiver6);
 		sender6.send(receiver6.localAddress(), bytes(6));
 		DatagramBatch batch = new DatagramBatch(4, 32);
 		Object[] datagram = awaitBatches(receiver6, batch, 1).get(0);
@@ -439,7 +466,7 @@ class UdpTransportTest {
 		for (int round = 0; round < 50; round++) {
 			UdpTransport receiver = new UdpTransport(ANY_LOOPBACK_PORT, true);
 			opened.add(receiver);
-			org.junit.jupiter.api.Assumptions.assumeTrue(receiver.receivesNatively(), "no native receiving on this system");
+			requireNative(receiver);
 			UdpTransport sender = open();
 			java.util.concurrent.atomic.AtomicReference<Throwable> ended = new java.util.concurrent.atomic.AtomicReference<>();
 			java.util.concurrent.CountDownLatch running = new java.util.concurrent.CountDownLatch(1);
