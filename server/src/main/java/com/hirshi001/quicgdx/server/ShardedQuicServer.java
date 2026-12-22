@@ -39,8 +39,6 @@ import com.hirshi001.quicgdx.transport.UdpTransport;
 public final class ShardedQuicServer implements Disposable {
 	/** The most shards there can be, which is as many as a Connection ID can name. */
 	public static final int MAX_SHARDS = 256;
-	/** How many datagrams may wait for a shard that is busy. More than that are dropped, as a network would. */
-	private static final int QUEUE_CAPACITY = 8192;
 	/** The longest a shard sleeps when it has nothing to do, in case something it was not told of needs doing. */
 	private static final long MAX_SLEEP_NANOS = 10_000_000;
 
@@ -94,8 +92,10 @@ public final class ShardedQuicServer implements Disposable {
 			throw new IllegalArgumentException("maxPacketSize must be from 1200 to 65527: " + config.maxPacketSize);
 		if (config.receiveBatchSize < 1 || config.receiveBatchSize > 1024)
 			throw new IllegalArgumentException("receiveBatchSize must be from 1 to 1024: " + config.receiveBatchSize);
-		if (config.datagramPoolSize < 1 || config.datagramPoolSize > 65536)
-			throw new IllegalArgumentException("datagramPoolSize must be from 1 to 65536: " + config.datagramPoolSize);
+		if (config.datagramPoolSize < 1 || config.datagramPoolSize > 1 << 20)
+			throw new IllegalArgumentException("datagramPoolSize must be from 1 to 1048576: " + config.datagramPoolSize);
+		if (config.shardQueueSize < 1 || config.shardQueueSize > 1 << 20)
+			throw new IllegalArgumentException("shardQueueSize must be from 1 to 1048576: " + config.shardQueueSize);
 
 		this.connectionIds = connectionIds;
 		this.config = new QuicServerConfig(config);
@@ -445,9 +445,9 @@ public final class ShardedQuicServer implements Disposable {
 		final int index;
 		final QuicEngine engine;
 		final EventLoopQuicServer server;
-		final ArrayBlockingQueue<Datagram> incoming = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
+		final ArrayBlockingQueue<Datagram> incoming = new ArrayBlockingQueue<>(config.shardQueueSize);
 		/** Holders the shard has emptied, for the socket's thread to fill again. */
-		final Ring<Datagram> spare = new Ring<>(config.datagramPoolSize);
+		final Ring<Datagram> spare = new Ring<>(Math.min(config.datagramPoolSize, config.shardQueueSize));
 		/** Whether the socket's thread has yet to wake this shard for what it has queued. Only that thread's. */
 		boolean wakePending;
 

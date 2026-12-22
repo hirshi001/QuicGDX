@@ -49,6 +49,7 @@ class ShardedQuicServerTest {
 	private ShardedQuicServer server;
 	private int receiveBatchSize = 32;
 	private int datagramPoolSize = 1024;
+	private int shardQueueSize = 8192;
 	private final List<NativeQuicClient> clients = new ArrayList<>();
 	private final List<LoopbackClient> clientParts = new ArrayList<>();
 
@@ -120,6 +121,7 @@ class ShardedQuicServerTest {
 		config.bindAddress = "127.0.0.1";
 		config.receiveBatchSize = receiveBatchSize;
 		config.datagramPoolSize = datagramPoolSize;
+		config.shardQueueSize = shardQueueSize;
 		start(config, SHARDS, new DefaultConnectionIdHandler());
 	}
 
@@ -282,6 +284,13 @@ class ShardedQuicServerTest {
 	@Test
 	void datagramsCanBeHandedOverOneAtATime () {
 		receiveBatchSize = 1;
+		connectionsAreSpreadOverThreadsAndEachStaysOnItsOwn();
+	}
+
+	@Test
+	void aShortQueueDropsWhatDoesNotFitAndQuicMakesUpForIt () {
+		// Shorter than a burst, and shorter than the pool, which is then no longer than it.
+		shardQueueSize = 8;
 		connectionsAreSpreadOverThreadsAndEachStaysOnItsOwn();
 	}
 
@@ -469,6 +478,9 @@ class ShardedQuicServerTest {
 		badBatch.receiveBatchSize = 0;
 		QuicServerConfig badPool = new QuicServerConfig(config);
 		badPool.datagramPoolSize = 0;
+		QuicServerConfig badQueue = new QuicServerConfig(config);
+		badQueue.shardQueueSize = 0;
+		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(badQueue, 2));
 		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(badPool, 2));
 		badPacket.maxPacketSize = 1000;
 		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(badBatch, 2));

@@ -40,10 +40,19 @@ public class QuicServerConfig {
 	public int receiveBatchSize = 32;
 
 	/**
+	 * For a {@link ShardedQuicServer}: how many datagrams may be waiting for one shard, between the socket's thread
+	 * taking them and the shard's own thread reading them. Datagrams that arrive for a shard that is this far behind are
+	 * dropped, which QUIC recovers from as it does from loss on the network. A full queue holds this many times
+	 * {@link #maxPacketSize} bytes, about 12 MB a shard by default. From 1 to 1048576.
+	 */
+	public int shardQueueSize = 8192;
+
+	/**
 	 * For a {@link ShardedQuicServer}: how many emptied datagram buffers each shard keeps to be filled again, so that
 	 * none is made for a datagram while the shard keeps up. Each is {@link #maxPacketSize} bytes, so the default holds
 	 * about 1.5 MB a shard. A shard that falls further behind than this has new buffers made for it, and the extra ones
-	 * are let go once it has caught up. Rounded up to a power of two. From 1 to 65536.
+	 * are let go once it has caught up. Rounded up to a power of two, and no more than {@link #shardQueueSize} are ever
+	 * of use. From 1 to 1048576.
 	 */
 	public int datagramPoolSize = 1024;
 
@@ -62,6 +71,7 @@ public class QuicServerConfig {
 		maxPacketSize = other.maxPacketSize;
 		receiveBatchSize = other.receiveBatchSize;
 		datagramPoolSize = other.datagramPoolSize;
+		shardQueueSize = other.shardQueueSize;
 	}
 
 	public QuicServerConfig (int port, String certificateChainPem, String privateKeyPem) {
