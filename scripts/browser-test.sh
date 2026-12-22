@@ -28,8 +28,12 @@ profile="$(mktemp -d)"
 server=$!
 chrome_pid=""
 cleanup() {
-	[ -n "$chrome_pid" ] && kill "$chrome_pid" 2> /dev/null || true
-	rm -rf "$profile"
+	if [ -n "$chrome_pid" ]; then
+		kill "$chrome_pid" 2> /dev/null || true
+		wait "$chrome_pid" 2> /dev/null || true
+	fi
+	# Chrome's helpers may still be writing to it; what is left behind is in a temporary place.
+	rm -rf "$profile" 2> /dev/null || true
 }
 trap cleanup EXIT
 
@@ -45,4 +49,6 @@ done
 chrome_pid=$!
 
 # The server ends when the page has, or when the time is up, with the verdict as its exit code.
-wait "$server"
+status=0
+wait "$server" || status=$?
+exit "$status"
