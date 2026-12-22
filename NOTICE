@@ -1,0 +1,7 @@
+QuicGDX
+Copyright 2026 hirshi001
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The native libraries distributed with the ngtcp2 module contain software
+developed by others, under their own licences. See THIRD-PARTY-NOTICES.md.

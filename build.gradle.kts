@@ -70,11 +70,29 @@ subprojects {
         if (project.name != "ngtcp2") mustRunAfter(":ngtcp2:test")
     }
 
+    // Every jar carries the licence and the notices that must go with it.
+    tasks.withType<Jar>().configureEach {
+        from(rootProject.files("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md")) {
+            into("META-INF")
+        }
+    }
+
     extensions.configure<PublishingExtension> {
         publications {
             create<MavenPublication>("maven") {
                 artifactId = "quicgdx-${project.name}"
                 from(components["java"])
+                pom {
+                    name = "QuicGDX ${project.name}"
+                    description = "QUIC and WebTransport networking for libGDX."
+                    url = "https://github.com/hirshi001/QuicGDX"
+                    licenses {
+                        license {
+                            name = "The Apache License, Version 2.0"
+                            url = "https://www.apache.org/licenses/LICENSE-2.0.txt"
+                        }
+                    }
+                }
             }
         }
     }

@@ -274,3 +274,23 @@ tasks.test {
     // Newer JDKs warn when a library is loaded without this.
     jvmArgs("--enable-native-access=ALL-UNNAMED")
 }
+
+// The natives jars hold ngtcp2 and OpenSSL in compiled form, so the notices their licences ask for go in with them.
+// jnigen writes these jars itself, without a way to add files, so they are added once it has.
+val noticeFiles = rootProject.files("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md")
+val nativesJars = layout.buildDirectory.dir("jnigen/libs")
+val noticesStaging = layout.buildDirectory.dir("jnigen/notices")
+tasks.matching { it.name.startsWith("jnigenPackage") }.configureEach {
+    inputs.files(noticeFiles)
+    doLast {
+        val staging = noticesStaging.get().asFile
+        project.delete(staging)
+        project.copy {
+            from(noticeFiles)
+            into(staging.resolve("META-INF"))
+        }
+        nativesJars.get().asFile.listFiles { file -> file.name.endsWith(".jar") }?.forEach { jar ->
+            ant.invokeMethod("zip", mapOf("destfile" to jar, "basedir" to staging, "update" to true))
+        }
+    }
+}

@@ -278,3 +278,9 @@ or CI runner that has the toolchain for them.
 ```
 
 Dependency versions live in `gradle/libs.versions.toml`.
+
+## Licence
+
+QuicGDX is licensed under the [Apache License, Version 2.0](LICENSE). The
+native libraries it builds include ngtcp2 (MIT) and OpenSSL (Apache 2.0); see
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
