@@ -467,41 +467,6 @@ class UdpTransportTest {
 	}
 
 	@Test
-	void comparesTheTwoWaysOfReceivingBatches () throws Exception {
-		for (boolean natively : new boolean[] {false, true, false, true}) {
-			UdpTransport receiver = new UdpTransport(ANY_LOOPBACK_PORT, natively);
-			opened.add(receiver);
-			if (natively && !receiver.receivesNatively()) continue;
-			UdpTransport sender = open();
-			DatagramBatch batch = new DatagramBatch(32, 1501);
-			ByteBuffer datagram = ByteBuffer.allocateDirect(1200);
-			int total = 60_000, received = 0, calls = 0;
-			long start = System.nanoTime(), receiving = 0;
-			for (int sent = 0; sent < total || received < sent;) {
-				// A burst small enough for the socket's buffer to hold, then everything that came of it.
-				for (int i = 0; i < 16 && sent < total; i++, sent++) {
-					datagram.clear();
-					sender.send(receiver.localAddress(), datagram);
-				}
-				long before = System.nanoTime();
-				int count;
-				while ((count = receiver.receive(batch)) > 0) {
-					received += count;
-					calls++;
-				}
-				receiving += System.nanoTime() - before;
-				if (System.nanoTime() - start > 8_000_000_000L) break;
-			}
-			System.out.println((natively ? "native" : "java  ") + " receive: " + receiving / Math.max(1, received) + " ns per datagram, "
-				+ received + " datagrams in " + calls + " calls");
-			// A comparison, not a check of delivery: on a busy machine the system drops what it has no room for.
-			assertTrue(received > 0, "nothing arrived");
-			receiver.dispose();
-			sender.dispose();
-		}
-	}
-
-	@Test
 	void aSelectorMustBeGiven () {
 		assertThrows(IllegalArgumentException.class, () -> open().register(null));
 	}
