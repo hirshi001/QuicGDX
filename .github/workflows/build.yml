@@ -1,0 +1,191 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same branch or pull request replaces the run in progress.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64
+            os: ubuntu-latest
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+          - name: macOS arm64
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      # Also checks the Gradle wrapper jar against the checksums Gradle publishes.
+      - uses: gradle/actions/setup-gradle@v4
+
+      # OpenSSL takes minutes to build and changes only when its version does, which is set in the build file.
+      - name: Cache OpenSSL
+        uses: actions/cache@v4
+        with:
+          path: |
+            ngtcp2/build/openssl-libs
+            .gradle/downloads
+          key: openssl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ngtcp2/build.gradle.kts') }}
+
+      # Everything short of running tests: all code compiled, and the native libraries built for this machine.
+      - name: Build
+        run: ./gradlew assemble testClasses jnigenBuildHost jnigenPackageAllDesktop --stacktrace
+
+      # Every module's tests, carrying on past a module that fails so that the summary covers them all.
+      - name: Test
+        run: ./gradlew build --continue --stacktrace
+
+      - name: Summarize the tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          "$(command -v python3 || command -v python)" scripts/test-summary.py "Tests on ${{ matrix.name }}"
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ matrix.name }}
+          path: |
+            */build/reports/tests
+            */build/test-results
+            */hs_err_pid*.log
+          if-no-files-found: ignore
+
+  # The browser clients' test pages, compiled by TeaVM and by GWT, run in headless Chrome against a real server.
+  browser:
+    name: Chrome (${{ matrix.backend }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [teavm, gwt]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache OpenSSL
+        uses: actions/cache@v4
+        with:
+          path: |
+            ngtcp2/build/openssl-libs
+            .gradle/downloads
+          key: openssl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ngtcp2/build.gradle.kts') }}
+
+      - name: Run the test page
+        run: |
+          google-chrome --version
+          scripts/browser-test.sh ${{ matrix.backend }}
+
+  # Windows has neither perl nor make as OpenSSL's build wants them, so its natives are cross-compiled on Linux, as they
+  # would be for a release, and then tested on Windows below.
+  windows-natives:
+    name: Windows x64 natives
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install the MinGW cross compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mingw-w64
+
+      - name: Cache OpenSSL
+        uses: actions/cache@v4
+        with:
+          path: |
+            ngtcp2/build/openssl-libs
+            .gradle/downloads
+          key: openssl-windows-cross-${{ hashFiles('ngtcp2/build.gradle.kts') }}
+
+      # In every module that has natives.
+      - name: Build the natives
+        run: ./gradlew jnigenBuildAllWindows jnigenPackageAllDesktop --stacktrace
+
+      - name: Show the OpenSSL build log
+        if: failure()
+        run: find . -name build.log -path '*buildOpenssl*' -exec tail -n 60 {} +
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-natives
+          path: '*/build/jnigen/libs/*.jar'
+          if-no-files-found: error
+          retention-days: 3
+
+  windows:
+    name: Windows x64
+    needs: windows-natives
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # Back to where each module's build left its jar.
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-natives
+
+      - name: Build
+        run: ./gradlew assemble testClasses "-Pquicgdx.prebuiltNatives=true" --stacktrace
+
+      - name: Test
+        run: ./gradlew build --continue "-Pquicgdx.prebuiltNatives=true" --stacktrace
+
+      - name: Summarize the tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          "$(command -v python3 || command -v python)" scripts/test-summary.py "Tests on Windows x64"
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-Windows x64
+          path: |
+            */build/reports/tests
+            */build/test-results
+            */hs_err_pid*.log
+          if-no-files-found: ignore

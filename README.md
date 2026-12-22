@@ -208,6 +208,12 @@ Not supported yet:
 
 Then open `http://localhost:8080/`.
 
+Or let headless Chrome do it, as CI does:
+
+```sh
+scripts/browser-test.sh teavm              # or gwt
+```
+
 ## Native code
 
 The `ngtcp2` module downloads [ngtcp2](https://github.com/ngtcp2/ngtcp2) and

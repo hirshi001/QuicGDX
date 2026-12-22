@@ -21,7 +21,7 @@ tasks.test {
 val testRuntime = the<SourceSetContainer>()["test"].runtimeClasspath
 tasks.register<JavaExec>("browserClientTestServer") {
     group = "verification"
-    description = "Runs the server the browser clients are tested against. Arguments: pageDir [quicPort] [httpPort]."
+    description = "Runs the server the browser clients are tested against. Arguments: pageDir [quicPort] [httpPort] [secondsToFinish]."
     dependsOn(":ngtcp2:jnigenBuildHost", ":ngtcp2:jnigenPackageAllDesktop", ":transport:jnigenBuildHost", ":transport:jnigenPackageAllDesktop")
     classpath = testRuntime
     mainClass.set("com.hirshi001.quicgdx.server.BrowserClientTestServer")
