@@ -284,6 +284,38 @@ class ShardedQuicServerTest {
 	}
 
 	@Test
+	void theSocketsThreadMakesNothingNewForEachDatagram () {
+		start();
+		connectClients();
+		Thread socketThread = null;
+		for (Thread thread : Thread.getAllStackTraces().keySet())
+			if (thread.getName().equals("QuicGdx-Socket-" + server.port())) socketThread = thread;
+		assertNotNull(socketThread);
+		com.sun.management.ThreadMXBean memory = (com.sun.management.ThreadMXBean)java.lang.management.ManagementFactory
+			.getThreadMXBean();
+
+		long[] perDatagram = new long[2];
+		for (int round = 0; round < 2; round++) {
+			// The first round fills whatever is kept for reuse; the second is the one that counts.
+			for (ClientSide side : clientSides)
+				side.datagrams.clear();
+			long before = memory.getThreadAllocatedBytes(socketThread.getId());
+			int each = 400;
+			byte[] datagram = new byte[1000];
+			for (int sent = 0; sent < each; sent++) {
+				for (QuicConnection connection : connections)
+					connection.sendDatagram(datagram, 0, datagram.length);
+				int wanted = sent + 1;
+				await( () -> clientSides.stream().allMatch(side -> side.datagrams.size() >= wanted));
+			}
+			perDatagram[round] = (memory.getThreadAllocatedBytes(socketThread.getId()) - before) / ((long)each * CLIENTS);
+		}
+		// A datagram here is a little over 1,000 bytes, so copying each into an array of its own would show. What is left
+		// is the sender's address, which the socket makes anew when the sender is not the one before.
+		assertTrue(perDatagram[1] < 500, perDatagram[1] + " bytes were allocated for each datagram");
+	}
+
+	@Test
 	void tasksRunOnTheConnectionsThread () {
 		start();
 		connectClients();
