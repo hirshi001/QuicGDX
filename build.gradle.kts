@@ -63,6 +63,12 @@ subprojects {
         "testRuntimeOnly"(libs.findLibrary("junit-platform-launcher").get())
     }
 
+    // With -Pquicgdx.prebuiltNatives, the natives jars already in place are used as they are and nothing native is built.
+    // For a machine without the tools to build them, such as Windows, given jars that were built elsewhere.
+    if (providers.gradleProperty("quicgdx.prebuiltNatives").isPresent) {
+        tasks.matching { it.name.startsWith("jnigen") || it.name.startsWith("buildOpenssl") }.configureEach { enabled = false }
+    }
+
     tasks.withType<Test>().configureEach {
         useJUnitPlatform()
         // The first test process to need a newly built native library copies it out of its jar to a shared place. Several

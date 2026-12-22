@@ -24,6 +24,8 @@ jobs:
         include:
           - name: Linux x64
             os: ubuntu-latest
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
           - name: macOS arm64
             os: macos-latest
     steps:
@@ -55,6 +57,81 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-reports-${{ matrix.name }}
+          path: |
+            */build/reports/tests
+            */build/test-results
+          if-no-files-found: ignore
+
+  # Windows has neither perl nor make as OpenSSL's build wants them, so its natives are cross-compiled on Linux, as they
+  # would be for a release, and then tested on Windows below.
+  windows-natives:
+    name: Windows x64 natives
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install the MinGW cross compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mingw-w64
+
+      - name: Cache OpenSSL
+        uses: actions/cache@v4
+        with:
+          path: |
+            ngtcp2/build/openssl-libs
+            .gradle/downloads
+          key: openssl-windows-cross-${{ hashFiles('ngtcp2/build.gradle.kts') }}
+
+      # In every module that has natives.
+      - name: Build the natives
+        run: ./gradlew jnigenBuildAllWindows jnigenPackageAllDesktop --stacktrace
+
+      - name: Show the OpenSSL build log
+        if: failure()
+        run: find . -name build.log -path '*buildOpenssl*' -exec tail -n 60 {} +
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-natives
+          path: '*/build/jnigen/libs/*.jar'
+          if-no-files-found: error
+          retention-days: 3
+
+  windows:
+    name: Windows x64
+    needs: windows-natives
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # Back to where each module's build left its jar.
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-natives
+
+      - name: Build and test
+        run: ./gradlew build "-Pquicgdx.prebuiltNatives=true" --stacktrace
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-Windows x64
           path: |
             */build/reports/tests
             */build/test-results
