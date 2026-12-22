@@ -1,8 +1,11 @@
 package com.hirshi001.quicgdx.webtransport;
 
+import com.hirshi001.quicgdx.engine.EngineSendBudget;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
+import java.util.AbstractList;
 import java.util.List;
+import java.util.RandomAccess;
 
 import com.hirshi001.quicgdx.engine.EngineCloseReason;
 import com.hirshi001.quicgdx.engine.EngineConnection;
@@ -259,6 +262,64 @@ final class Http3Connection implements EngineConnectionListener {
 		request.ignoreRest();
 		pending.ended(new EngineCloseReason(EngineCloseReason.Kind.CONNECT_FAILED, true, code,
 			"The server refused the session with status " + status), false);
+	}
+
+	// --- The order of sending ---
+
+	private final ReadyStreams readyStreams = new ReadyStreams();
+
+	/** Called when a session is given a scheduler, or has it taken away. */
+	void schedulingChanged () {
+		WtSession current = session;
+		connection.setSendScheduler(current != null && current.scheduler != null ? this::firstToSend : null);
+	}
+
+	/** The engine's scheduler: asks the session's about the session's streams, and puts HTTP/3's own ahead of them. */
+	private EngineStream firstToSend (EngineConnection connection, List<EngineStream> ready, boolean datagramWaiting,
+		EngineSendBudget budget) {
+		WtSession current = session;
+		if (current == null || current.scheduler == null) return null;
+		for (int i = 0, n = ready.size(); i < n; i++) {
+			EngineStream stream = ready.get(i);
+			Object owner = stream.getUserObject();
+			// A control stream, or the request that carries the session's own messages: nothing should hold these up.
+			if (!(owner instanceof WtStream) || ((WtStream)owner).session != current) return stream;
+		}
+		readyStreams.ready = ready;
+		try {
+			WebTransportStream chosen = current.scheduler.next(current, readyStreams, datagramWaiting, budget);
+			if (chosen instanceof WtStream && ((WtStream)chosen).session == current) return ((WtStream)chosen).engineStream;
+			return null;
+		} finally {
+			readyStreams.ready = null;
+		}
+	}
+
+	/** The engine's list of streams, seen as the session's: each one's user object is its stream. Not a copy. */
+	private static final class ReadyStreams extends AbstractList<WebTransportStream> implements RandomAccess {
+		List<EngineStream> ready;
+
+		@Override
+		public WebTransportStream get (int index) {
+			return (WebTransportStream)ready.get(index).getUserObject();
+		}
+
+		@Override
+		public int size () {
+			return ready.size();
+		}
+
+		@Override
+		public int indexOf (Object stream) {
+			for (int i = 0, n = ready.size(); i < n; i++)
+				if (ready.get(i).getUserObject() == stream) return i;
+			return -1;
+		}
+
+		@Override
+		public boolean contains (Object stream) {
+			return indexOf(stream) >= 0;
+		}
 	}
 
 	// --- Streams and datagrams of sessions ---

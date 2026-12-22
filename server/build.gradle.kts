@@ -25,3 +25,12 @@ tasks.register<JavaExec>("browserClientTestServer") {
     mainClass.set("com.hirshi001.quicgdx.server.BrowserClientTestServer")
     jvmArgs("--enable-native-access=ALL-UNNAMED")
 }
+
+tasks.register<JavaExec>("schedulerBenchmark") {
+    group = "verification"
+    description = "Measures what a send scheduler costs per packet. Arguments: [megabytes] [busyStreams] [idleStreams]."
+    dependsOn(":ngtcp2:jnigenBuildHost", ":ngtcp2:jnigenPackageAllDesktop")
+    classpath = testRuntime
+    mainClass.set("com.hirshi001.quicgdx.server.SchedulerBenchmark")
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+}

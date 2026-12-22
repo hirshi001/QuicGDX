@@ -112,12 +112,43 @@ public final class NativeConnection {
 	*/
 
 	/**
-	 * Writes the next datagram to send into {@code dest}.
+	 * Writes the next datagram to send into {@code dest}. Unless {@link #setSendPlan} says otherwise, the application's
+	 * datagrams go first, then its streams in turn.
 	 *
 	 * @return its length, 0 if there is nothing to send now, or a negative error code
 	 */
 	public static native int write (long conn, ByteBuffer dest, int offset, int capacity, long now); /*
 		return qg_conn_write(env, (QgConn*)conn, (uint8_t*)dest + offset, (size_t)capacity, (uint64_t)now);
+	*/
+
+	/** The most streams {@link #setSendPlan} takes. */
+	public static final int MAX_SEND_PLAN = 8;
+
+	/**
+	 * Says what the next datagram {@link #write} puts together should hold: data from these streams, in this order, ahead
+	 * of the application's datagrams, and no more than {@code limits[i]} bytes of each, or as much as fits where that is
+	 * 0. Room left over goes to the other streams in turn, unless {@code hold} is set: then nothing else of the
+	 * application's goes into it, and with no streams named, nothing of the application's at all. The plan is used once.
+	 */
+	public static native void setSendPlan (long conn, long[] streams, int[] limits, int count, boolean hold); /*
+		qg_conn_set_send_plan((QgConn*)conn, (const int64_t*)streams, (const int32_t*)limits, (size_t)count, hold != 0);
+	*/
+
+	/** Set in the result of {@link #readyStreams} when a datagram of the application's is waiting to be sent. */
+	public static final int READY_DATAGRAM = 0x10000;
+
+	/** The part of the result of {@link #readyStreams} that is the number of streams: every bit below {@link #READY_DATAGRAM}. */
+	public static final int READY_COUNT_MASK = READY_DATAGRAM - 1;
+
+	/**
+	 * Writes into {@code dest} the IDs of the streams that have something to send and are not held back by flow control,
+	 * at most {@code capacity} of them, which must be below {@link #READY_DATAGRAM}, and into {@code unsent} how many
+	 * bytes each has waiting.
+	 * @return how many, in the bits of {@link #READY_COUNT_MASK}, with the {@link #READY_DATAGRAM} bit set if a datagram
+	 *         is waiting too
+	 */
+	public static native int readyStreams (long conn, long[] dest, long[] unsent, int capacity); /*
+		return qg_conn_ready_streams((QgConn*)conn, (int64_t*)dest, (int64_t*)unsent, (size_t)capacity);
 	*/
 
 	/** The time at which {@link #handleExpiry} must be called, or -1 (the largest unsigned value) if never. */

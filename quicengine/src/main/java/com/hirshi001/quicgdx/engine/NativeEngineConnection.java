@@ -3,9 +3,9 @@ package com.hirshi001.quicgdx.engine;
 import java.net.SocketAddress;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.Iterator;
 
+import com.badlogic.gdx.utils.LongMap;
 import com.hirshi001.quicgdx.ngtcp2.ConnectionCallbacks;
 import com.hirshi001.quicgdx.ngtcp2.NativeConnection;
 import com.hirshi001.quicgdx.ngtcp2.Ngtcp2;
@@ -27,9 +27,29 @@ final class NativeEngineConnection implements EngineConnection, ConnectionCallba
 	private String applicationProtocol;
 	/** The Connection IDs that route packets to this connection, all of which are removed when it closes. */
 	final ArrayList<ConnectionId> connectionIds = new ArrayList<>();
-	private final HashMap<Long, NativeEngineStream> streams = new HashMap<>();
+	/** By ID. Keyed by the number itself, as looking one up happens for every packet and must not allocate. */
+	private final LongMap<NativeEngineStream> streams = new LongMap<>();
 	/** Streams the application has opened that the peer does not allow yet, oldest first. */
 	private final ArrayDeque<NativeEngineStream> pendingStreams = new ArrayDeque<>();
+
+	// The engine's bookkeeping: whether the next advance is to visit this connection, where it is among the engine's timers
+	// (or -1) and when its own runs out, and where it is in the engine's list.
+	boolean waiting;
+	int timerIndex = -1;
+	long deadline;
+	int listIndex;
+
+	private EngineSendScheduler scheduler;
+	/** What the scheduler is shown. As many streams as this are listed for it at most. */
+	private final long[] readyIds = new long[64];
+	private final long[] readyUnsent = new long[64];
+	private final long[] planIds = new long[NativeConnection.MAX_SEND_PLAN];
+	private final int[] planLimits = new int[NativeConnection.MAX_SEND_PLAN];
+	private final Budget budget = new Budget();
+	private final ArrayList<EngineStream> ready = new ArrayList<>();
+
+	/** Whether the scheduler kept something back, and the engine has this connection down to be asked again. */
+	boolean heldBack;
 
 	/** Set by {@link #close}; the engine carries it out the next time it advances. */
 	boolean closeRequested;
@@ -65,6 +85,7 @@ final class NativeEngineConnection implements EngineConnection, ConnectionCallba
 		NativeEngineStream stream = new NativeEngineStream(this, NativeEngineStream.NOT_OPEN, bidirectional, true, listener);
 		pendingStreams.add(stream);
 		openPendingStreams();
+		touch();
 		return stream;
 	}
 
@@ -104,6 +125,7 @@ final class NativeEngineConnection implements EngineConnection, ConnectionCallba
 		if (offset < 0 || length < 0 || offset + length > data.length)
 			throw new IndexOutOfBoundsException("offset " + offset + ", length " + length + ", array " + data.length);
 		if (!isConnected()) return false;
+		touch();
 		return NativeConnection.sendDatagram(handle, data, offset, length);
 	}
 
@@ -121,6 +143,92 @@ final class NativeEngineConnection implements EngineConnection, ConnectionCallba
 		closeRequested = true;
 		closeErrorCode = errorCode;
 		closeMessage = reason == null ? "" : reason;
+		touch();
+	}
+
+	/** Called when the application has given the connection something to send. */
+	void touch () {
+		engine.needsAdvance(this);
+	}
+
+	@Override
+	public void setSendScheduler (EngineSendScheduler scheduler) {
+		this.scheduler = scheduler;
+	}
+
+	/**
+	 * Asks the scheduler, if there is one and anything of the application's could be sent, what the next packet should
+	 * hold, and tells the native connection.
+	 */
+	void planPacket () {
+		if (scheduler == null) return;
+		int result = NativeConnection.readyStreams(handle, readyIds, readyUnsent, readyIds.length);
+		int count = result & NativeConnection.READY_COUNT_MASK;
+		boolean datagramWaiting = (result & NativeConnection.READY_DATAGRAM) != 0;
+		// Asked even with only one thing to send, as it may want that kept back.
+		if (count == 0 && !datagramWaiting) return;
+		ready.clear();
+		for (int i = 0; i < count; i++) {
+			NativeEngineStream stream = streams.get(readyIds[i]);
+			if (stream == null) continue;
+			stream.unsent = readyUnsent[i];
+			ready.add(stream);
+		}
+		int planned = 0;
+		// Close to what a packet carries of streams, once its own needs are met.
+		int size = NativeConnection.maxDatagramSize(handle);
+		budget.room = size > 0 ? size : 1100;
+		budget.hold = false;
+		try {
+			// Once to begin with, whatever is waiting, and then for as long as there are streams left to name.
+			while (planned < planIds.length && budget.room > 0 && (planned == 0 || !ready.isEmpty())) {
+				budget.limit = 0;
+				EngineStream chosen = scheduler.next(this, ready, datagramWaiting, budget);
+				if (!(chosen instanceof NativeEngineStream) || chosen.connection() != this || chosen.id() < 0) break;
+				NativeEngineStream stream = (NativeEngineStream)chosen;
+				// Each stream is named once for a packet, or a limit would mean nothing.
+				if (!ready.remove(stream)) break;
+				planIds[planned] = stream.id();
+				planLimits[planned] = budget.limit;
+				planned++;
+				if (budget.hold) break;
+				long take = Math.min(stream.unsent, budget.room);
+				if (budget.limit > 0) take = Math.min(take, budget.limit);
+				// What it costs the packet to say which stream the bytes belong to, and where.
+				budget.room -= take + 8;
+			}
+		} catch (Throwable ex) {
+			engine.listenerFailed(ex);
+			planned = 0;
+			budget.hold = false;
+		} finally {
+			ready.clear();
+		}
+		if (planned > 0 || budget.hold) NativeConnection.setSendPlan(handle, planIds, planLimits, planned, budget.hold);
+		// What was kept back is offered to the scheduler again the next time the engine advances.
+		if (budget.hold) engine.heldBack(this);
+	}
+
+	private static final class Budget implements EngineSendBudget {
+		long room;
+		int limit;
+		boolean hold;
+
+		@Override
+		public void hold () {
+			hold = true;
+		}
+
+		@Override
+		public int remaining () {
+			return (int)Math.max(0, room);
+		}
+
+		@Override
+		public void limit (int maxBytes) {
+			if (maxBytes <= 0) throw new IllegalArgumentException("maxBytes must be above zero: " + maxBytes);
+			limit = maxBytes;
+		}
 	}
 
 	@Override
@@ -239,6 +347,11 @@ final class NativeEngineConnection implements EngineConnection, ConnectionCallba
 		} catch (Throwable ex) {
 			engine.listenerFailed(ex);
 		}
+	}
+
+	@Override
+	public void onNewConnectionId (byte[] connectionId) {
+		if (engine.connectionIdGenerator != null) engine.connectionIdGenerator.generate(connectionId);
 	}
 
 	@Override

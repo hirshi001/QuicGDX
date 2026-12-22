@@ -38,7 +38,8 @@ public final class BrowserClientTestServer {
 		SelfSignedCertificate certificate = SelfSignedCertificate.generate("127.0.0.1", 10);
 		QuicServerConfig config = new QuicServerConfig(quicPort, certificate.certificatePem, certificate.privateKeyPem);
 		config.bindAddress = "127.0.0.1";
-		NativeQuicServer server = new NativeQuicServer(config);
+		NativeQuicServer server = NativeQuicServer.create(config);
+		server.start();
 		server.setAcceptor(connection -> {
 			System.out.println("[server] accepted a " + connection.protocol() + " connection");
 			QuicStream welcome = connection.openStream(false, null);

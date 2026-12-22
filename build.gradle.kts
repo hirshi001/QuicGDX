@@ -14,6 +14,8 @@ val javaRelease = mapOf(
     "gwt" to 8,
     "teavm" to 11,
     "server" to 17,
+    "netty" to 17,
+    "examples" to 17,
 )
 
 // Modules whose sources must ship inside the main jar, because the GWT
@@ -63,6 +65,9 @@ subprojects {
 
     tasks.withType<Test>().configureEach {
         useJUnitPlatform()
+        // The first test process to need a newly built native library copies it out of its jar to a shared place. Several
+        // doing so at once leave a file that macOS refuses to load, so one module's tests go first, alone.
+        if (project.name != "ngtcp2") mustRunAfter(":ngtcp2:test")
     }
 
     extensions.configure<PublishingExtension> {

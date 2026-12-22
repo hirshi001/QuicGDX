@@ -12,6 +12,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -36,6 +37,7 @@ jmethodID m_stream_reset;
 jmethodID m_stream_stop_sending;
 jmethodID m_stream_closed;
 jmethodID m_datagram;
+jmethodID m_new_connection_id;
 jmethodID m_connection_id_issued;
 jmethodID m_connection_id_retired;
 
@@ -87,6 +89,11 @@ struct QgConn {
 
     std::map<int64_t, Stream> streams;
     int64_t last_served = -1;
+    // Set by qg_conn_set_send_plan, and used up by the next qg_conn_write.
+    int64_t plan_streams[QG_MAX_SEND_PLAN];
+    size_t plan_limits[QG_MAX_SEND_PLAN];
+    size_t plan_count = 0;
+    bool plan_hold = false;
     std::deque<std::vector<uint8_t>> datagrams;
     std::vector<uint8_t> pinned;
     ngtcp2_cid initial_scid;
@@ -125,10 +132,25 @@ ngtcp2_conn *get_conn(ngtcp2_crypto_conn_ref *ref) { return ((QgConn *)ref->user
 
 void rand_cb(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *) { RAND_bytes(dest, (int)destlen); }
 
+// Makes a Connection ID of this endpoint's own: random bytes, which the Java
+// side is then shown and may change.
+bool new_cid(QgConn *c, uint8_t *data, size_t len) {
+    if (RAND_bytes(data, (int)len) != 1) return false;
+    JNIEnv *env = c->env;
+    jbyteArray array = env->NewByteArray((jsize)len);
+    if (array == nullptr) return false;
+    env->SetByteArrayRegion(array, 0, (jsize)len, (const jbyte *)data);
+    env->CallVoidMethod(c->callbacks, m_new_connection_id, array);
+    bool ok = !env->ExceptionCheck();
+    if (ok) env->GetByteArrayRegion(array, 0, (jsize)len, (jbyte *)data);
+    env->DeleteLocalRef(array);
+    return ok;
+}
+
 int get_new_connection_id_cb(ngtcp2_conn *, ngtcp2_cid *cid, ngtcp2_stateless_reset_token *token, size_t cidlen,
                              void *user_data) {
     QgConn *c = (QgConn *)user_data;
-    if (RAND_bytes(cid->data, (int)cidlen) != 1) return NGTCP2_ERR_CALLBACK_FAILURE;
+    if (!new_cid(c, cid->data, cidlen)) return NGTCP2_ERR_CALLBACK_FAILURE;
     cid->datalen = cidlen;
     if (ngtcp2_crypto_generate_stateless_reset_token(token->data, c->context->reset_secret,
                                                      sizeof(c->context->reset_secret), cid) != 0) {
@@ -416,6 +438,7 @@ bool qg_init(JNIEnv *env) {
     m_stream_stop_sending = env->GetMethodID(cls, "onStreamStopSending", "(JJ)V");
     m_stream_closed = env->GetMethodID(cls, "onStreamClosed", "(J)V");
     m_datagram = env->GetMethodID(cls, "onDatagram", "([BI)V");
+    m_new_connection_id = env->GetMethodID(cls, "onNewConnectionId", "([B)V");
     m_connection_id_issued = env->GetMethodID(cls, "onConnectionIdIssued", "([B)V");
     m_connection_id_retired = env->GetMethodID(cls, "onConnectionIdRetired", "([B)V");
     return !env->ExceptionCheck();
@@ -570,7 +593,11 @@ QgConn *qg_conn_client_new(JNIEnv *env, QgContext *context, QgTls *tls, jobject 
     dcid.datalen = SCID_LEN;
     scid.datalen = SCID_LEN;
     RAND_bytes(dcid.data, (int)dcid.datalen);
-    RAND_bytes(scid.data, (int)scid.datalen);
+    if (!new_cid(c, scid.data, scid.datalen)) {
+        *error = NGTCP2_ERR_CALLBACK_FAILURE;
+        qg_conn_free(env, c);
+        return nullptr;
+    }
 
     ngtcp2_settings settings;
     ngtcp2_transport_params params;
@@ -617,7 +644,11 @@ QgConn *qg_conn_server_new(JNIEnv *env, QgContext *context, QgTls *tls, jobject 
 
     ngtcp2_cid &scid = c->initial_scid;
     scid.datalen = SCID_LEN;
-    RAND_bytes(scid.data, (int)scid.datalen);
+    if (!new_cid(c, scid.data, scid.datalen)) {
+        *error = NGTCP2_ERR_CALLBACK_FAILURE;
+        qg_conn_free(env, c);
+        return nullptr;
+    }
 
     ngtcp2_settings settings;
     ngtcp2_transport_params params;
@@ -670,21 +701,109 @@ int qg_conn_read(JNIEnv *env, QgConn *c, const uint8_t *packet, size_t len, uint
     return rv;
 }
 
+int qg_conn_ready_streams(QgConn *c, int64_t *dest, int64_t *unsent, size_t cap) {
+    // With congestion control letting nothing more out, there is nothing to
+    // decide the order of, and the scan and the question would be wasted.
+    if (ngtcp2_conn_get_cwnd_left2(c->conn) == 0) return 0;
+    // In the order they would be served, so that when there are more than fit,
+    // which are left out changes from one call to the next.
+    size_t count = 0;
+    auto start = c->streams.upper_bound(c->last_served);
+    for (auto it = start; it != c->streams.end() && count < cap; ++it) {
+        if (!it->second.wants_write()) continue;
+        unsent[count] = (int64_t)(it->second.written - it->second.sent);
+        dest[count++] = it->first;
+    }
+    for (auto it = c->streams.begin(); it != start && count < cap; ++it) {
+        if (!it->second.wants_write()) continue;
+        unsent[count] = (int64_t)(it->second.written - it->second.sent);
+        dest[count++] = it->first;
+    }
+    return (int)count | (c->datagrams.empty() ? 0 : QG_READY_DATAGRAM);
+}
+
+void qg_conn_set_send_plan(QgConn *c, const int64_t *streams, const int32_t *limits, size_t count, bool hold) {
+    c->plan_hold = hold;
+    c->plan_count = std::min(count, (size_t)QG_MAX_SEND_PLAN);
+    for (size_t i = 0; i < c->plan_count; i++) {
+        c->plan_streams[i] = streams[i];
+        c->plan_limits[i] = limits[i] > 0 ? (size_t)limits[i] : 0;
+    }
+}
+
 int qg_conn_write(JNIEnv *env, QgConn *c, uint8_t *dest, size_t cap, uint64_t ts) {
     c->env = env;
     ngtcp2_path_storage ps;
     ngtcp2_path_storage_zero(&ps);
     ngtcp2_pkt_info pi;
 
+    // The application's plan for this packet, if it made one: streams to take
+    // from, in order, and how much from each at most. It is good for this one
+    // packet only.
+    int64_t plan_streams[QG_MAX_SEND_PLAN];
+    size_t plan_limits[QG_MAX_SEND_PLAN];
+    size_t plan_count = c->plan_count, plan_at = 0;
+    for (size_t i = 0; i < plan_count; i++) {
+        plan_streams[i] = c->plan_streams[i];
+        plan_limits[i] = c->plan_limits[i];
+    }
+    c->plan_count = 0;
+    // Whether the plan is all of the application's that this packet may hold.
+    // What the connection itself has to say, such as acknowledgements, is not
+    // the application's to keep back, and goes regardless.
+    bool hold = c->plan_hold;
+    c->plan_hold = false;
+    size_t limit = 0;
+    // The next stream of the plan that still has something to send.
+    auto next_planned = [&]() {
+        while (plan_at < plan_count) {
+            auto it = c->streams.find(plan_streams[plan_at]);
+            limit = plan_limits[plan_at++];
+            if (it != c->streams.end() && it->second.wants_write()) return it;
+        }
+        limit = 0;
+        return c->streams.end();
+    };
+    // After the plan, the other streams' turns. Those in the plan have had
+    // what the application wanted them to have of this packet.
+    auto next_unplanned = [&]() {
+        auto planned = [&](int64_t id) {
+            for (size_t i = 0; i < plan_count; i++) {
+                if (plan_streams[i] == id) return true;
+            }
+            return false;
+        };
+        auto start = c->streams.upper_bound(c->last_served);
+        for (auto it = start; it != c->streams.end(); ++it) {
+            if (it->second.wants_write() && !planned(it->first)) return it;
+        }
+        for (auto it = c->streams.begin(); it != start; ++it) {
+            if (it->second.wants_write() && !planned(it->first)) return it;
+        }
+        return c->streams.end();
+    };
+
+    // A plan that names a stream with something to send begins the packet with
+    // it. Otherwise datagrams do.
+    auto first = next_planned();
+    size_t first_limit = limit;
+
     // Datagrams go first: they are only worth sending while they are fresh.
-    while (!c->datagrams.empty()) {
+    // As many as fit share a packet, and stream data takes the room they leave.
+    while (!hold && first == c->streams.end() && !c->datagrams.empty()) {
         std::vector<uint8_t> &datagram = c->datagrams.front();
         ngtcp2_vec vec = {datagram.data(), datagram.size()};
         int accepted = 0;
         ngtcp2_ssize n = ngtcp2_conn_writev_datagram(c->conn, &ps.path, &pi, dest, cap, &accepted,
-                                                     NGTCP2_WRITE_DATAGRAM_FLAG_NONE, 0, &vec, 1, ts);
+                                                     NGTCP2_WRITE_DATAGRAM_FLAG_MORE, 0, &vec, 1, ts);
         if (n == NGTCP2_ERR_INVALID_ARGUMENT || n == NGTCP2_ERR_INVALID_STATE) {
             // Too long for the peer or the path, or datagrams are not allowed.
+            c->datagrams.pop_front();
+            continue;
+        }
+        if (n == NGTCP2_ERR_WRITE_MORE) {
+            // It is in, and the packet has room for more: the next datagram,
+            // or when there are no more, whatever streams have to send.
             c->datagrams.pop_front();
             continue;
         }
@@ -702,7 +821,14 @@ int qg_conn_write(JNIEnv *env, QgConn *c, uint8_t *dest, size_t cap, uint64_t ts
     // Stream data from as many streams as fit goes into one packet. ngtcp2
     // reports NGTCP2_ERR_WRITE_MORE while there is room for another stream.
     for (;;) {
-        auto it = next_stream(c);
+        auto it = first;
+        if (it != c->streams.end()) {
+            limit = first_limit;
+            first = c->streams.end();
+        } else {
+            it = next_planned();
+            if (it == c->streams.end() && !hold) it = plan_count == 0 ? next_stream(c) : next_unplanned();
+        }
         int64_t stream_id = -1;
         uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_NONE;
         ngtcp2_vec vec = {nullptr, 0};
@@ -719,6 +845,7 @@ int qg_conn_write(JNIEnv *env, QgConn *c, uint8_t *dest, size_t cap, uint64_t ts
                 Chunk &chunk = *s->chunks[index];
                 vec.base = chunk.data + offset;
                 vec.len = chunk.len - offset;
+                if (limit > 0 && vec.len > limit) vec.len = limit;
                 veccnt = 1;
             }
             sending_fin = s->fin && s->sent + vec.len == s->written;

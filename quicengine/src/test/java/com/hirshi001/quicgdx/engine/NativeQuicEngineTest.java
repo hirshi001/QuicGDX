@@ -329,6 +329,300 @@ class NativeQuicEngineTest {
 
 	// --- Datagrams ---
 
+	/** What the server saw of streams told apart by the first byte of what each carries. */
+	private static class Arrivals implements EngineConnectionListener {
+		final int[] received = new int[256];
+		/** The order streams finished in, and how much of every stream had arrived when each did. */
+		final List<Integer> finished = new ArrayList<>();
+		final List<int[]> receivedAtFinish = new ArrayList<>();
+		/** How much stream data had arrived when the first datagram did, or -1 if none has. */
+		int streamBytesBeforeDatagram = -1;
+		int total;
+
+		@Override
+		public EngineStreamListener onStreamOpened (EngineConnection connection, EngineStream stream) {
+			return new EngineStreamListener() {
+				int tag = -1;
+
+				@Override
+				public void onData (EngineStream s, byte[] data, int offset, int length) {
+					if (tag < 0) tag = data[offset];
+					received[tag] += length;
+					total += length;
+				}
+
+				@Override
+				public void onFinished (EngineStream s) {
+					finished.add(tag);
+					receivedAtFinish.add(received.clone());
+				}
+			};
+		}
+
+		@Override
+		public void onDatagram (EngineConnection connection, byte[] data, int offset, int length) {
+			if (streamBytesBeforeDatagram < 0) streamBytesBeforeDatagram = total;
+		}
+	}
+
+	/** Brings a connection up whose server side notes what arrives when. */
+	private EngineConnection startConnected (Arrivals arrivals) {
+		serverConfig.certificateChainPem = certificate.certificatePem;
+		serverConfig.privateKeyPem = certificate.privateKeyPem;
+		options.serverCertificateHashes = new byte[][] {certificate.sha256()};
+		NativeQuicEngine serverEngine = engine(serverConfig);
+		serverEngine.setAcceptor(connection -> arrivals);
+		server = network.attach("server", serverEngine);
+		client = network.attach("client", engine(clientConfig));
+		EngineConnection connection = connect();
+		assertTrue(network.runUntil( () -> clientSide.connected, 5));
+		return connection;
+	}
+
+	/** Opens three streams and writes the same amount to each at once. Each stream's user object is its number. */
+	private void writeThreeStreams (EngineConnection connection, int length) {
+		for (int tag = 0; tag < 3; tag++) {
+			byte[] payload = new byte[length];
+			java.util.Arrays.fill(payload, (byte)tag);
+			EngineStream stream = connection.openStream(false, null);
+			stream.setUserObject(tag);
+			stream.write(payload, 0, length);
+			stream.finish();
+		}
+	}
+
+	@Test
+	void streamsTakeTurnsWhenNothingSaysOtherwise () {
+		Arrivals arrivals = new Arrivals();
+		EngineConnection connection = startConnected(arrivals);
+		writeThreeStreams(connection, 300_000);
+		assertTrue(network.runUntil( () -> arrivals.finished.size() == 3, 60));
+		// When the first stream was done, the others were nearly done too.
+		int[] atFirst = arrivals.receivedAtFinish.get(0);
+		for (int tag = 0; tag < 3; tag++)
+			assertTrue(atFirst[tag] > 250_000, "stream " + tag + " had only " + atFirst[tag]);
+	}
+
+	@Test
+	void aSchedulerDecidesWhichStreamIsSentFirst () {
+		Arrivals arrivals = new Arrivals();
+		EngineConnection connection = startConnected(arrivals);
+		int[] asked = {0};
+		// The highest number first.
+		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
+			asked[0]++;
+			assertSame(connection, c);
+			assertFalse(ready.isEmpty(), "asked with nothing to choose from");
+			EngineStream best = ready.get(0);
+			for (EngineStream stream : ready)
+				if ((Integer)stream.getUserObject() > (Integer)best.getUserObject()) best = stream;
+			return best;
+		});
+		writeThreeStreams(connection, 300_000);
+		assertTrue(network.runUntil( () -> arrivals.finished.size() == 3, 60));
+		assertEquals(java.util.Arrays.asList(2, 1, 0), arrivals.finished);
+		// Each stream was all but done before the next got anything to speak of.
+		int[] atFirst = arrivals.receivedAtFinish.get(0);
+		assertEquals(300_000, atFirst[2]);
+		assertTrue(atFirst[1] < 30_000, "stream 1 already had " + atFirst[1]);
+		assertTrue(atFirst[0] < 30_000, "stream 0 already had " + atFirst[0]);
+		int[] atSecond = arrivals.receivedAtFinish.get(1);
+		assertTrue(atSecond[0] < 30_000, "stream 0 already had " + atSecond[0]);
+		assertTrue(asked[0] > 100, "asked only " + asked[0] + " times");
+		for (int tag = 0; tag < 3; tag++)
+			assertEquals(300_000, arrivals.received[tag]);
+
+		// With the scheduler taken away, the turns come back.
+		connection.setSendScheduler(null);
+		int before = asked[0];
+		Arrivals fresh = arrivals;
+		fresh.finished.clear();
+		fresh.receivedAtFinish.clear();
+		java.util.Arrays.fill(fresh.received, 0);
+		writeThreeStreams(connection, 300_000);
+		assertTrue(network.runUntil( () -> fresh.finished.size() == 3, 60));
+		assertEquals(before, asked[0]);
+		for (int tag = 0; tag < 3; tag++)
+			assertTrue(fresh.receivedAtFinish.get(0)[tag] > 250_000);
+	}
+
+	@Test
+	void aSchedulerCanShareEachPacketOutByTheByte () {
+		Arrivals arrivals = new Arrivals();
+		EngineConnection connection = startConnected(arrivals);
+		// Of every packet: 600 bytes of stream 2, then 300 of stream 1, and what is left to whoever's turn it is, which
+		// with those two spoken for is stream 0.
+		List<Integer> rooms = new ArrayList<>();
+		int[] asks = {0};
+		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
+			asks[0]++;
+			EngineStream wanted = null;
+			for (EngineStream stream : ready) {
+				int tag = (Integer)stream.getUserObject();
+				if (tag == 2 || (tag == 1 && wanted == null)) wanted = stream;
+			}
+			if (wanted == null) return null;
+			if (rooms.size() < 2) rooms.add(budget.remaining());
+			budget.limit((Integer)wanted.getUserObject() == 2 ? 600 : 300);
+			return wanted;
+		});
+		writeThreeStreams(connection, 300_000);
+		assertTrue(network.runUntil( () -> arrivals.finished.size() == 3, 60));
+		for (int tag = 0; tag < 3; tag++)
+			assertEquals(300_000, arrivals.received[tag]);
+
+		// Stream 2 finished first, having had twice what stream 1 had, and stream 0 had the remainder.
+		assertEquals(2, (int)arrivals.finished.get(0));
+		int[] atFirst = arrivals.receivedAtFinish.get(0);
+		assertTrue(atFirst[1] > 135_000 && atFirst[1] < 165_000, "stream 1 had " + atFirst[1]);
+		// What is left of a packet after those 900 bytes depends on how large the path lets packets be.
+		assertTrue(atFirst[0] > 30_000 && atFirst[0] < 295_000, "stream 0 had " + atFirst[0]);
+		// The room it was told of went down by what it had asked for.
+		assertTrue(rooms.get(0) >= 1000 && rooms.get(0) <= 1500, "room " + rooms.get(0));
+		assertEquals(rooms.get(0) - 608, (int)rooms.get(1));
+		assertTrue(asks[0] > 500, "asked only " + asks[0] + " times");
+
+		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
+			assertThrows(IllegalArgumentException.class, () -> budget.limit(0));
+			return null;
+		});
+		arrivals.finished.clear();
+		writeThreeStreams(connection, 50_000);
+		assertTrue(network.runUntil( () -> arrivals.finished.size() == 3, 60));
+	}
+
+	@Test
+	void aSchedulerDecidesWhetherDatagramsWaitForStreams () {
+		// Usually a datagram goes ahead of stream data already waiting.
+		Arrivals arrivals = new Arrivals();
+		EngineConnection connection = startConnected(arrivals);
+		writeThreeStreams(connection, 200_000);
+		assertTrue(connection.sendDatagram(bytes("now"), 0, 3));
+		assertTrue(network.runUntil( () -> arrivals.finished.size() == 3 && arrivals.streamBytesBeforeDatagram >= 0, 60));
+		assertTrue(arrivals.streamBytesBeforeDatagram < 20_000, "the datagram waited for " + arrivals.streamBytesBeforeDatagram);
+
+		// A scheduler that always names a stream makes datagrams wait until no stream has anything left.
+		boolean[] sawDatagramWaiting = {false};
+		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
+			sawDatagramWaiting[0] |= datagramWaiting;
+			// With only the datagram left, there is no stream to name, and it goes.
+			return ready.isEmpty() ? null : ready.get(0);
+		});
+		arrivals.finished.clear();
+		arrivals.streamBytesBeforeDatagram = -1;
+		arrivals.total = 0;
+		writeThreeStreams(connection, 200_000);
+		assertTrue(connection.sendDatagram(bytes("later"), 0, 5));
+		assertTrue(network.runUntil( () -> arrivals.finished.size() == 3 && arrivals.streamBytesBeforeDatagram >= 0, 60));
+		assertTrue(sawDatagramWaiting[0]);
+		assertTrue(arrivals.streamBytesBeforeDatagram > 550_000, "the datagram waited only for " + arrivals.streamBytesBeforeDatagram);
+	}
+
+	@Test
+	void aSchedulerCanKeepEverythingBack () {
+		Arrivals arrivals = new Arrivals();
+		EngineConnection connection = startConnected(arrivals);
+		network.settle();
+		boolean[] paused = {true};
+		int[] asks = {0}, alone = {0}, empty = {0};
+		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
+			asks[0]++;
+			if (ready.size() == 1 && !datagramWaiting) alone[0]++;
+			if (ready.isEmpty()) empty[0]++;
+			if (paused[0]) budget.hold();
+			return null;
+		});
+
+		// A datagram on its own is asked about, and kept back.
+		assertTrue(connection.sendDatagram(bytes("wait"), 0, 4));
+		network.settle();
+		assertTrue(empty[0] > 0, "not asked about a datagram alone");
+		assertEquals(-1, arrivals.streamBytesBeforeDatagram);
+
+		// So is one stream on its own, and all of them together.
+		writeThreeStreams(connection, 50_000);
+		network.settle();
+		network.settle();
+		assertEquals(0, arrivals.total);
+		assertEquals(-1, arrivals.streamBytesBeforeDatagram);
+		// Once for each time the engine was advanced, which with a clock that jumps ahead is not often.
+		assertTrue(asks[0] >= 3, "asked only " + asks[0] + " times");
+		// The connection is none the worse for having had nothing to say.
+		assertNull(clientSide.closed);
+
+		// Let go, it all arrives, without anything having to prompt the connection.
+		paused[0] = false;
+		assertTrue(network.runUntil( () -> arrivals.finished.size() == 3 && arrivals.streamBytesBeforeDatagram >= 0, 60));
+		for (int tag = 0; tag < 3; tag++)
+			assertEquals(50_000, arrivals.received[tag]);
+		assertEquals(0, arrivals.streamBytesBeforeDatagram);
+
+		// A stream on its own is asked about as well.
+		alone[0] = 0;
+		arrivals.finished.clear();
+		EngineStream stream = connection.openStream(false, null);
+		stream.write(new byte[20_000], 0, 20_000);
+		stream.finish();
+		assertTrue(network.runUntil( () -> arrivals.finished.size() == 1, 60));
+		assertTrue(alone[0] > 5, "asked about a lone stream only " + alone[0] + " times");
+	}
+
+	@Test
+	void aSchedulerCanSendOneStreamAndKeepTheRestBack () {
+		Arrivals arrivals = new Arrivals();
+		EngineConnection connection = startConnected(arrivals);
+		boolean[] paused = {true};
+		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
+			if (!paused[0]) return null;
+			// Stream 1 and nothing else.
+			budget.hold();
+			for (EngineStream stream : ready)
+				if ((Integer)stream.getUserObject() == 1) return stream;
+			return null;
+		});
+		writeThreeStreams(connection, 50_000);
+		assertTrue(network.runUntil( () -> arrivals.finished.size() == 1, 60));
+		network.settle();
+		assertEquals(java.util.Arrays.asList(1), arrivals.finished);
+		assertEquals(50_000, arrivals.received[1]);
+		assertEquals(0, arrivals.received[0]);
+		assertEquals(0, arrivals.received[2]);
+		paused[0] = false;
+		assertTrue(network.runUntil( () -> arrivals.finished.size() == 3, 60));
+	}
+
+	@Test
+	void aSchedulerThatMisbehavesIsIgnored () {
+		Arrivals arrivals = new Arrivals();
+		EngineConnection connection = startConnected(arrivals);
+		// Naming a stream of another connection, or nothing sensible, leaves the usual order.
+		EngineStream[] foreign = new EngineStream[1];
+		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> foreign[0]);
+		Recorder other = new Recorder();
+		EngineConnection second = client.engine.connect(server.address, options, other, network.now);
+		foreign[0] = second.openStream(false, null);
+		writeThreeStreams(connection, 100_000);
+		assertTrue(network.runUntil( () -> arrivals.finished.size() == 3, 60));
+
+		// One that throws does not stop anything being sent, and the failure reaches whoever drives the engine.
+		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
+			throw new IllegalStateException("scheduler");
+		});
+		arrivals.finished.clear();
+		writeThreeStreams(connection, 100_000);
+		int failures = 0;
+		for (int i = 0; i < 100_000 && arrivals.finished.size() < 3; i++) {
+			try {
+				network.runUntil( () -> arrivals.finished.size() == 3, 60);
+			} catch (IllegalStateException ex) {
+				assertEquals("scheduler", ex.getMessage());
+				failures++;
+			}
+		}
+		assertEquals(3, arrivals.finished.size());
+		assertTrue(failures > 0);
+	}
+
 	@Test
 	void exchangesDatagrams () {
 		EngineConnection connection = startConnected();
@@ -339,6 +633,35 @@ class NativeQuicEngineTest {
 		assertTrue(network.runUntil( () -> !serverSide.datagrams.isEmpty() && !clientSide.datagrams.isEmpty(), 5));
 		assertArrayEquals(bytes("ping"), serverSide.datagrams.get(0));
 		assertArrayEquals(bytes("pong"), clientSide.datagrams.get(0));
+	}
+
+	@Test
+	void smallDatagramsAndStreamDataShareAPacket () {
+		EngineConnection connection = startConnected();
+		// Let what follows the handshake settle, so that the packets counted are these alone.
+		network.settle();
+		int before = client.sent.size();
+		for (int i = 0; i < 20; i++)
+			assertTrue(connection.sendDatagram(new byte[] {(byte)i, 1, 2, 3, 4, 5, 6, 7, 8, 9}, 0, 10));
+		EngineStream stream = connection.openStream(false, null);
+		stream.write(bytes("with them"), 0, 9);
+		stream.finish();
+		assertTrue(network.runUntil( () -> serverSide.datagrams.size() == 20 && !serverSide.streams.isEmpty()
+			&& serverSide.streams.get(0).finished, 5));
+		// In the order they were sent, and all of it in one packet where it used to take twenty-one.
+		for (int i = 0; i < 20; i++)
+			assertEquals(i, serverSide.datagrams.get(i)[0]);
+		assertArrayEquals(bytes("with them"), serverSide.streams.get(0).data.toByteArray());
+		int packets = 0;
+		for (byte[] packet : client.sent.subList(before, client.sent.size()))
+			if (packet.length > 200) packets++;
+		assertEquals(1, packets, "packets carrying the data");
+
+		// More than one packet's worth still all arrives.
+		serverSide.datagrams.clear();
+		for (int i = 0; i < 40; i++)
+			assertTrue(connection.sendDatagram(new byte[100], 0, 100));
+		assertTrue(network.runUntil( () -> serverSide.datagrams.size() == 40, 5));
 	}
 
 	@Test

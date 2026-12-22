@@ -55,4 +55,19 @@ public interface QuicEngine extends Disposable {
 	 *         nothing to wait for
 	 */
 	long advance (long nowNanos, DatagramTransport transport);
+
+	/**
+	 * How many connections the engine holds, counting those still being established and those that have closed but are
+	 * not yet forgotten.
+	 */
+	int connectionCount ();
+
+	/**
+	 * Sets something to be told when the engine is given work between calls: when the application writes to a stream,
+	 * sends a datagram, or opens or closes something, at a time when {@link #advance} was not about to be called anyway.
+	 * It is for a caller that sleeps until the time {@code advance} returned, which would otherwise not know to call it
+	 * sooner. The listener is called on the thread that did the work, possibly many times before the next
+	 * {@code advance}, and must not call back into the engine. May be null.
+	 */
+	void setWakeListener (Runnable listener);
 }

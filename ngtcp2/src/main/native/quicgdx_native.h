@@ -73,6 +73,23 @@ int qg_conn_read(JNIEnv *env, QgConn *conn, const uint8_t *packet, size_t len, u
 // Writes the next datagram to send into dest. Returns its length, or 0 if
 // there is nothing to send now.
 int qg_conn_write(JNIEnv *env, QgConn *conn, uint8_t *dest, size_t cap, uint64_t ts);
+
+// The most streams a plan can name.
+#define QG_MAX_SEND_PLAN 8
+// Says what the next packet qg_conn_write puts together should hold: data from
+// these streams, in this order, ahead of datagrams, and no more than limits[i]
+// bytes of each (0 for as much as fits). Room left over goes to other streams
+// in turn, unless hold is set: then nothing else of the application's goes
+// into the packet, and with no streams named, nothing of it at all. The plan
+// is used once.
+void qg_conn_set_send_plan(QgConn *conn, const int64_t *streams, const int32_t *limits, size_t count, bool hold);
+
+// Set in the result of qg_conn_ready_streams when a datagram is waiting.
+#define QG_READY_DATAGRAM 0x10000
+// Writes the IDs of streams that have something to send and are free to send
+// it, at most cap (which must be below QG_READY_DATAGRAM), with how many bytes
+// each has waiting, and returns how many streams.
+int qg_conn_ready_streams(QgConn *conn, int64_t *dest, int64_t *unsent, size_t cap);
 // The time at which qg_conn_handle_expiry must be called; UINT64_MAX if never.
 uint64_t qg_conn_expiry(QgConn *conn);
 int qg_conn_handle_expiry(JNIEnv *env, QgConn *conn, uint64_t ts);

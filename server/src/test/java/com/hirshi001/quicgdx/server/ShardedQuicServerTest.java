@@ -1,0 +1,512 @@
+package com.hirshi001.quicgdx.server;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.io.ByteArrayOutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import com.hirshi001.quicgdx.CloseReason;
+import com.hirshi001.quicgdx.ConnectOptions;
+import com.hirshi001.quicgdx.ConnectionListener;
+import com.hirshi001.quicgdx.QuicConnection;
+import com.hirshi001.quicgdx.QuicStream;
+import com.hirshi001.quicgdx.StreamListener;
+import com.hirshi001.quicgdx.client.NativeQuicClient;
+import com.hirshi001.quicgdx.Protocol;
+import com.hirshi001.quicgdx.engine.NativeQuicEngine;
+import com.hirshi001.quicgdx.engine.QuicEngineConfig;
+import com.hirshi001.quicgdx.engine.SelfSignedCertificate;
+import com.hirshi001.quicgdx.transport.ReceiveMode;
+import com.hirshi001.quicgdx.transport.UdpTransport;
+import com.hirshi001.quicgdx.webtransport.WebTransportSession;
+import com.hirshi001.quicgdx.webtransport.WebTransportSessionListener;
+import com.hirshi001.quicgdx.webtransport.WebTransportTestClient;
+
+/** A {@link ShardedQuicServer} serving real clients over UDP on this machine, and the rule that sorts its packets. */
+@Timeout(60)
+class ShardedQuicServerTest {
+	private static final int SHARDS = 4;
+	private static final int CLIENTS = 16;
+	private static SelfSignedCertificate certificate;
+
+	private ShardedQuicServer server;
+	private final List<NativeQuicClient> clients = new ArrayList<>();
+	private final List<LoopbackClient> clientParts = new ArrayList<>();
+
+	/** The server's side of every connection, and the threads each was called on. Used from several threads. */
+	private final CopyOnWriteArrayList<QuicConnection> accepted = new CopyOnWriteArrayList<>();
+	private final ConcurrentHashMap<QuicConnection, Set<Thread>> threads = new ConcurrentHashMap<>();
+	private final AtomicInteger closed = new AtomicInteger();
+
+	/** One client's view. Used only by the test's thread. */
+	private static class ClientSide implements ConnectionListener {
+		boolean connected;
+		CloseReason closed;
+		final ByteArrayOutputStream reply = new ByteArrayOutputStream();
+		boolean replyFinished;
+		final List<byte[]> datagrams = new ArrayList<>();
+
+		@Override
+		public void onConnected (QuicConnection connection) {
+			connected = true;
+		}
+
+		@Override
+		public void onDatagram (QuicConnection connection, byte[] data, int offset, int length) {
+			datagrams.add(java.util.Arrays.copyOfRange(data, offset, offset + length));
+		}
+
+		@Override
+		public void onClosed (QuicConnection connection, CloseReason reason) {
+			closed = reason;
+		}
+
+		StreamListener replies () {
+			return new StreamListener() {
+				@Override
+				public void onData (QuicStream stream, byte[] data, int offset, int length) {
+					reply.write(data, offset, length);
+				}
+
+				@Override
+				public void onFinished (QuicStream stream) {
+					replyFinished = true;
+				}
+			};
+		}
+	}
+
+	private final List<ClientSide> clientSides = new ArrayList<>();
+	private final List<QuicConnection> connections = new ArrayList<>();
+
+	@BeforeAll
+	static void generateCertificate () {
+		certificate = SelfSignedCertificate.generate("localhost", 7);
+	}
+
+	@AfterEach
+	void dispose () {
+		for (LoopbackClient parts : clientParts)
+			parts.dispose();
+		if (server != null) server.dispose();
+	}
+
+	private void seen (QuicConnection connection) {
+		threads.computeIfAbsent(connection, c -> ConcurrentHashMap.newKeySet()).add(Thread.currentThread());
+	}
+
+	/** Starts a server that echoes streams and datagrams, noting the thread of every call. */
+	private void start () {
+		QuicServerConfig config = new QuicServerConfig(0, certificate.certificatePem, certificate.privateKeyPem);
+		config.bindAddress = "127.0.0.1";
+		start(config, SHARDS, new DefaultConnectionIdHandler());
+	}
+
+	private void start (QuicServerConfig config, int shardCount, ConnectionIdHandler handler) {
+		server = ShardedQuicServer.create(config, shardCount, handler);
+		server.setAcceptor(connection -> {
+			seen(connection);
+			accepted.add(connection);
+			return new ConnectionListener() {
+				@Override
+				public StreamListener onStreamOpened (QuicConnection c, QuicStream stream) {
+					seen(c);
+					return new StreamListener() {
+						@Override
+						public void onData (QuicStream s, byte[] data, int offset, int length) {
+							seen(c);
+							s.write(data, offset, length);
+						}
+
+						@Override
+						public void onFinished (QuicStream s) {
+							seen(c);
+							s.finish();
+						}
+					};
+				}
+
+				@Override
+				public void onDatagram (QuicConnection c, byte[] data, int offset, int length) {
+					seen(c);
+					c.sendDatagram(data, offset, length);
+				}
+
+				@Override
+				public void onClosed (QuicConnection c, CloseReason reason) {
+					seen(c);
+					closed.incrementAndGet();
+				}
+			};
+		});
+		server.start();
+	}
+
+	private void connectClients () {
+		for (int i = 0; i < CLIENTS; i++) {
+			LoopbackClient parts = new LoopbackClient();
+			clientParts.add(parts);
+			NativeQuicClient client = parts.client;
+			clients.add(client);
+			ClientSide side = new ClientSide();
+			clientSides.add(side);
+			ConnectOptions options = new ConnectOptions("127.0.0.1", server.port());
+			options.serverCertificateHashes = new byte[][] {certificate.sha256()};
+			connections.add(client.connect(options, side));
+		}
+		await( () -> clientSides.stream().allMatch(side -> side.connected) && accepted.size() == CLIENTS);
+	}
+
+	/** Runs the clients, which unlike the server need it, until the condition holds. */
+	private void await (BooleanSupplier condition) {
+		long deadline = System.nanoTime() + 30_000_000_000L;
+		while (true) {
+			for (NativeQuicClient client : clients)
+				client.update();
+			if (condition.getAsBoolean()) return;
+			assertTrue(System.nanoTime() < deadline, () -> "timed out: " + clientSides.stream().filter(side -> side.connected).count()
+				+ " of " + clientSides.size() + " clients connected, " + accepted.size() + " accepted, "
+				+ clientSides.stream().filter(side -> side.closed != null).count() + " closed, " + server.connectionCount()
+				+ " counted, " + server.liveShardCount() + " shards");
+			try {
+				Thread.sleep(1);
+			} catch (InterruptedException ex) {
+				throw new AssertionError(ex);
+			}
+		}
+	}
+
+	@Test
+	void connectionsAreSpreadOverThreadsAndEachStaysOnItsOwn () {
+		start();
+		connectClients();
+		assertEquals(CLIENTS, server.connectionCount());
+
+		// Enough data that it takes many packets each way, all of which must find the right shard.
+		Random random = new Random(3);
+		List<byte[]> payloads = new ArrayList<>();
+		for (int i = 0; i < CLIENTS; i++) {
+			byte[] payload = new byte[200_000];
+			random.nextBytes(payload);
+			payloads.add(payload);
+			QuicStream stream = connections.get(i).openStream(true, clientSides.get(i).replies());
+			stream.write(payload, 0, payload.length);
+			stream.finish();
+		}
+		await( () -> clientSides.stream().allMatch(side -> side.replyFinished));
+		for (int i = 0; i < CLIENTS; i++)
+			assertArrayEquals(payloads.get(i), clientSides.get(i).reply.toByteArray());
+
+		for (int i = 0; i < CLIENTS; i++)
+			connections.get(i).sendDatagram(new byte[] {(byte)i}, 0, 1);
+		await( () -> clientSides.stream().allMatch(side -> !side.datagrams.isEmpty()));
+		for (int i = 0; i < CLIENTS; i++)
+			assertArrayEquals(new byte[] {(byte)i}, clientSides.get(i).datagrams.get(0));
+
+		Set<Thread> used = new HashSet<>();
+		for (QuicConnection connection : accepted) {
+			Set<Thread> mine = threads.get(connection);
+			assertEquals(1, mine.size(), "a connection was called on more than one thread");
+			used.addAll(mine);
+		}
+		// Sixteen connections all landing on one shard of four by chance is a one in a billion event.
+		assertTrue(used.size() > 1, "every connection was on the same thread");
+		assertTrue(used.size() <= SHARDS);
+		for (Thread thread : used)
+			assertTrue(thread.getName().startsWith("QuicGdx-Shard-"), thread.getName());
+	}
+
+	@Test
+	void tasksRunOnTheConnectionsThread () {
+		start();
+		connectClients();
+		// From this thread, which is none of the server's, send each client a datagram.
+		ConcurrentHashMap<QuicConnection, Thread> ranOn = new ConcurrentHashMap<>();
+		for (QuicConnection connection : accepted) {
+			assertTrue(server.execute(connection, () -> {
+				ranOn.put(connection, Thread.currentThread());
+				connection.sendDatagram(new byte[] {42}, 0, 1);
+			}));
+		}
+		await( () -> clientSides.stream().allMatch(side -> !side.datagrams.isEmpty()));
+		for (QuicConnection connection : accepted)
+			assertEquals(threads.get(connection), Set.of(ranOn.get(connection)));
+
+		// A connection that has ended takes no more tasks.
+		connections.get(0).close(0, "bye");
+		await( () -> closed.get() == 1 && server.connectionCount() == CLIENTS - 1);
+		int refused = 0;
+		for (QuicConnection connection : accepted)
+			if (!server.execute(connection, () -> {
+			})) refused++;
+		assertEquals(1, refused);
+	}
+
+	@Test
+	void browsersAreServedToo () {
+		start();
+		List<byte[]> echoed = new ArrayList<>();
+		List<NativeQuicEngine> engines = new ArrayList<>();
+		List<UdpTransport> transports = new ArrayList<>();
+		List<WebTransportSession> sessions = new ArrayList<>();
+		ByteBuffer buffer = ByteBuffer.allocateDirect(65536);
+		try {
+			// Several, so that it is all but certain they are not all on one shard.
+			for (int i = 0; i < 8; i++) {
+				NativeQuicEngine engine = new NativeQuicEngine(new QuicEngineConfig());
+				engines.add(engine);
+				transports.add(new UdpTransport(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), ReceiveMode.SINGLE));
+				sessions.add(WebTransportTestClient.connect(engine, new InetSocketAddress(InetAddress.getLoopbackAddress(),
+					server.port()), certificate.sha256(), "/game", new WebTransportSessionListener() {
+						@Override
+						public void onDatagram (WebTransportSession session, byte[] data, int offset, int length) {
+							echoed.add(java.util.Arrays.copyOfRange(data, offset, offset + length));
+						}
+					}));
+			}
+			boolean[] sent = new boolean[1];
+			await( () -> {
+				for (int i = 0; i < engines.size(); i++) {
+					SocketAddress from;
+					while ((from = transports.get(i).receive(buffer.clear())) != null) {
+						buffer.flip();
+						engines.get(i).receive(from, buffer, System.nanoTime());
+					}
+					engines.get(i).advance(System.nanoTime(), transports.get(i));
+				}
+				if (!sent[0] && sessions.stream().allMatch(WebTransportSession::isOpen)) {
+					sent[0] = true;
+					for (WebTransportSession session : sessions)
+						session.sendDatagram(new byte[] {7}, 0, 1);
+				}
+				return echoed.size() == sessions.size();
+			});
+			assertEquals(8, accepted.size());
+			Set<Thread> used = new HashSet<>();
+			for (QuicConnection connection : accepted) {
+				assertEquals(Protocol.WEBTRANSPORT, connection.protocol());
+				assertEquals(1, threads.get(connection).size());
+				used.addAll(threads.get(connection));
+			}
+			assertTrue(used.size() > 1, "every browser was on the same thread");
+		} finally {
+			for (NativeQuicEngine engine : engines)
+				engine.dispose();
+			for (UdpTransport transport : transports)
+				transport.dispose();
+		}
+	}
+
+	@Test
+	void disposingTellsEveryClient () {
+		start();
+		connectClients();
+		ShardedQuicServer disposed = server;
+		server = null;
+		disposed.dispose();
+		assertEquals(CLIENTS, closed.get());
+		assertEquals(0, disposed.connectionCount());
+		await( () -> clientSides.stream().allMatch(side -> side.closed != null));
+		for (ClientSide side : clientSides) {
+			assertTrue(side.closed.byPeer);
+			assertEquals("server closed", side.closed.message);
+		}
+		assertThrows(IllegalStateException.class, disposed::start);
+	}
+
+	@Test
+	void anUnstartedServerHoldsItsPortAndCanBeDisposed () {
+		QuicServerConfig config = new QuicServerConfig(0, certificate.certificatePem, certificate.privateKeyPem);
+		ShardedQuicServer unstarted = ShardedQuicServer.create(config, 2);
+		assertTrue(unstarted.port() > 0);
+		assertEquals(2, unstarted.shardCount());
+		QuicServerConfig taken = new QuicServerConfig(unstarted.port(), certificate.certificatePem, certificate.privateKeyPem);
+		assertThrows(RuntimeException.class, () -> ShardedQuicServer.create(taken, 2));
+		unstarted.dispose();
+
+		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(config, 0));
+		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(config, 257));
+		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(new QuicServerConfig(), 2));
+	}
+
+	/** Connects more clients, and says which threads the server put them on. */
+	private Set<Thread> connectMore (int count) {
+		int before = accepted.size();
+		for (int i = 0; i < count; i++) {
+			LoopbackClient parts = new LoopbackClient();
+			clientParts.add(parts);
+			NativeQuicClient client = parts.client;
+			clients.add(client);
+			ClientSide side = new ClientSide();
+			clientSides.add(side);
+			ConnectOptions options = new ConnectOptions("127.0.0.1", server.port());
+			options.serverCertificateHashes = new byte[][] {certificate.sha256()};
+			connections.add(client.connect(options, side));
+		}
+		await( () -> clientSides.stream().allMatch(side -> side.connected) && accepted.size() == before + count);
+		Set<Thread> used = new HashSet<>();
+		for (QuicConnection connection : accepted.subList(before, before + count))
+			used.addAll(threads.get(connection));
+		return used;
+	}
+
+	/** Has every client that is still connected send a datagram, and waits for each to get it back. */
+	private void everyoneStillWorks () {
+		List<ClientSide> open = new ArrayList<>();
+		for (int i = 0; i < connections.size(); i++) {
+			ClientSide side = clientSides.get(i);
+			if (side.closed != null) continue;
+			side.datagrams.clear();
+			assertTrue(connections.get(i).sendDatagram(new byte[] {1}, 0, 1));
+			open.add(side);
+		}
+		await( () -> open.stream().allMatch(side -> !side.datagrams.isEmpty()));
+	}
+
+	@Test
+	void shardsCanBeAddedWhileRunning () {
+		QuicServerConfig config = new QuicServerConfig(0, certificate.certificatePem, certificate.privateKeyPem);
+		config.bindAddress = "127.0.0.1";
+		start(config, 1, new DefaultConnectionIdHandler());
+		assertEquals(1, connectMore(6).size());
+
+		server.setShardCount(4);
+		assertEquals(4, server.shardCount());
+		assertEquals(4, server.liveShardCount());
+		assertTrue(connectMore(16).size() > 1, "the new shards took no connections");
+		everyoneStillWorks();
+		for (QuicConnection connection : accepted)
+			assertEquals(1, threads.get(connection).size());
+		assertEquals(22, server.connectionCount());
+	}
+
+	@Test
+	void shardsCanBeRetiredWhileRunning () {
+		start();
+		connectClients();
+		Set<Thread> before = new HashSet<>();
+		for (QuicConnection connection : accepted)
+			before.addAll(threads.get(connection));
+		assertTrue(before.size() > 1);
+
+		server.setShardCount(1);
+		assertEquals(1, server.shardCount());
+		// Nobody was disconnected, and everybody new goes to the one shard left.
+		everyoneStillWorks();
+		Set<Thread> after = connectMore(8);
+		assertEquals(1, after.size());
+		assertEquals("QuicGdx-Shard-0", after.iterator().next().getName());
+		everyoneStillWorks();
+		assertTrue(server.liveShardCount() > 1);
+
+		// The retiring shards go once the clients they had have gone.
+		for (int i = 0; i < CLIENTS; i++)
+			connections.get(i).close(0, "bye");
+		await( () -> server.liveShardCount() == 1);
+		for (Thread thread : before) {
+			if (thread.getName().equals("QuicGdx-Shard-0")) continue;
+			await( () -> !thread.isAlive());
+		}
+		everyoneStillWorks();
+		assertEquals(8, server.connectionCount());
+
+		// And shards can be brought back.
+		server.setShardCount(3);
+		assertEquals(3, server.liveShardCount());
+		assertTrue(connectMore(16).size() > 1);
+		everyoneStillWorks();
+
+		assertThrows(IllegalArgumentException.class, () -> server.setShardCount(0));
+		assertThrows(IllegalArgumentException.class, () -> server.setShardCount(ShardedQuicServer.MAX_SHARDS + 1));
+	}
+
+	@Test
+	void aRetiringShardIsPutBackToWorkIfTheCountGoesUpAgain () {
+		start();
+		connectClients();
+		server.setShardCount(1);
+		server.setShardCount(SHARDS);
+		assertEquals(SHARDS, server.liveShardCount());
+		assertTrue(connectMore(16).size() > 1);
+		everyoneStillWorks();
+	}
+
+	@Test
+	void theWayConnectionIdsNameShardsCanBeReplaced () {
+		// The shard's number in the last byte, and a mark in the one before it.
+		AtomicInteger created = new AtomicInteger();
+		ConnectionIdHandler handler = new ConnectionIdHandler() {
+			@Override
+			public void create (int shard, byte[] connectionId) {
+				created.incrementAndGet();
+				assertEquals(LENGTH, connectionId.length);
+				connectionId[LENGTH - 2] = 0x5A;
+				connectionId[LENGTH - 1] = (byte)shard;
+			}
+
+			@Override
+			public int shardOf (ByteBuffer packet, int offset) {
+				return packet.get(offset + LENGTH - 2) == 0x5A ? packet.get(offset + LENGTH - 1) & 0xFF : -1;
+			}
+		};
+		QuicServerConfig config = new QuicServerConfig(0, certificate.certificatePem, certificate.privateKeyPem);
+		config.bindAddress = "127.0.0.1";
+		start(config, SHARDS, handler);
+		assertTrue(connectMore(CLIENTS).size() > 1);
+		everyoneStillWorks();
+		// Each connection needs several IDs over its life.
+		assertTrue(created.get() >= CLIENTS, "created " + created.get());
+	}
+
+	@Test
+	void theDefaultHandlerKnowsItsOwnConnectionIds () {
+		DefaultConnectionIdHandler handler = new DefaultConnectionIdHandler();
+		Random random = new Random(11);
+		for (int shard = 0; shard < 256; shard++) {
+			byte[] id = new byte[ConnectionIdHandler.LENGTH];
+			random.nextBytes(id);
+			byte[] original = id.clone();
+			handler.create(shard, id);
+			// Where the ID is in the buffer is respected, and the buffer is left as it was.
+			ByteBuffer packet = ByteBuffer.allocate(40);
+			packet.position(5);
+			packet.put(id);
+			packet.position(2);
+			assertEquals(shard, handler.shardOf(packet, 5));
+			assertEquals(2, packet.position());
+			// Most of the ID is still random.
+			int kept = 0;
+			for (int i = 0; i < id.length; i++)
+				if (id[i] == original[i]) kept++;
+			assertTrue(kept >= 13);
+		}
+		// IDs it did not make are almost never taken for its own, nor are another handler's.
+		DefaultConnectionIdHandler other = new DefaultConnectionIdHandler();
+		int mistaken = 0;
+		for (int i = 0; i < 20_000; i++) {
+			byte[] id = new byte[ConnectionIdHandler.LENGTH];
+			random.nextBytes(id);
+			if (handler.shardOf(ByteBuffer.wrap(id), 0) != -1) mistaken++;
+			other.create(i % 256, id);
+			if (handler.shardOf(ByteBuffer.wrap(id), 0) != -1) mistaken++;
+		}
+		assertTrue(mistaken < 20, "mistaken " + mistaken);
+	}
+}

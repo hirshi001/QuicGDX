@@ -6,6 +6,9 @@ import com.hirshi001.quicgdx.ngtcp2.NativeConnection;
 
 /** A stream of an {@link NativeEngineConnection}. */
 final class NativeEngineStream implements EngineStream {
+	private Object userObject;
+	/** How much was waiting to be sent when the scheduler was last shown this stream. */
+	long unsent;
 	/** The ID of a stream this side has asked for but the peer does not yet allow, so that QUIC has not been told of it. */
 	static final long NOT_OPEN = -1;
 
@@ -58,6 +61,16 @@ final class NativeEngineStream implements EngineStream {
 	}
 
 	@Override
+	public Object getUserObject () {
+		return userObject;
+	}
+
+	@Override
+	public void setUserObject (Object userObject) {
+		this.userObject = userObject;
+	}
+
+	@Override
 	public void setListener (EngineStreamListener listener) {
 		this.listener = listener;
 	}
@@ -83,6 +96,7 @@ final class NativeEngineStream implements EngineStream {
 			pendingLength += length;
 		} else if (isLive()) {
 			NativeConnection.streamWrite(connection.handle, id, data, offset, length);
+			connection.touch();
 		}
 	}
 
@@ -97,7 +111,10 @@ final class NativeEngineStream implements EngineStream {
 		if (writeEnded || (!local && !bidirectional)) return;
 		writeEnded = true;
 		finished = true;
-		if (isLive()) NativeConnection.streamFinish(connection.handle, id);
+		if (isLive()) {
+			NativeConnection.streamFinish(connection.handle, id);
+			connection.touch();
+		}
 	}
 
 	@Override
@@ -112,6 +129,7 @@ final class NativeEngineStream implements EngineStream {
 			connection.abandonPendingStream(this);
 		} else if (isLive()) {
 			NativeConnection.streamReset(connection.handle, id, errorCode);
+			connection.touch();
 		}
 	}
 
@@ -120,7 +138,10 @@ final class NativeEngineStream implements EngineStream {
 		if (errorCode < 0) throw new IllegalArgumentException("errorCode must not be negative: " + errorCode);
 		if (readStopped || (local && !bidirectional)) return;
 		readStopped = true;
-		if (isLive()) NativeConnection.streamStopReading(connection.handle, id, errorCode);
+		if (isLive()) {
+			NativeConnection.streamStopReading(connection.handle, id, errorCode);
+			connection.touch();
+		}
 	}
 
 	/** Tells QUIC about everything done to the stream while it was waiting to be opened. */
@@ -131,5 +152,6 @@ final class NativeEngineStream implements EngineStream {
 		pendingLength = 0;
 		if (finished) NativeConnection.streamFinish(connection.handle, id);
 		if (readStopped && bidirectional) NativeConnection.streamStopReading(connection.handle, id, 0);
+		connection.touch();
 	}
 }

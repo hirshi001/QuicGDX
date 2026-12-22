@@ -29,3 +29,7 @@ include("server")
 include("gwt")
 // WebTransport client for the TeaVM backend (gdx-teavm).
 include("teavm")
+// Runs servers and clients on Netty event loops. Optional: nothing else depends on it.
+include("netty")
+// Small programs showing the library in use. Not published.
+include("examples")

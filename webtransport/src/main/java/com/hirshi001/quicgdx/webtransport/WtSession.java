@@ -14,6 +14,7 @@ final class WtSession implements WebTransportSession {
 	private final Http3Connection http3;
 	/** The stream the session was asked for on, whose ID is the session's. Null on a client until the request is sent. */
 	EngineStream requestStream;
+	WebTransportSendScheduler scheduler;
 	private final String authority, path, origin;
 	WebTransportSessionListener listener;
 	private Object userObject;
@@ -69,6 +70,7 @@ final class WtSession implements WebTransportSession {
 		stream.listener = listener;
 		EngineStream engineStream = http3.connection.openStream(bidirectional, stream.events());
 		stream.engineStream = engineStream;
+		engineStream.setUserObject(stream);
 		if (!bidirectional) stream.neverRead();
 		// Every stream of a session starts by saying what it is and which session it is for.
 		ByteArrayOutputStream header = new ByteArrayOutputStream();
@@ -100,7 +102,20 @@ final class WtSession implements WebTransportSession {
 		if (datagram.length < prefix + length) datagram = new byte[prefix + length];
 		for (int i = 0; i < prefix; i++)
 			datagram[i] = (byte)(quarter >>> (8 * (prefix - 1 - i)));
-		datagram[0] |= (byte)(prefix == 1 ? 0 : prefix == 2 ? 0x40 : prefix == 4 ? 0x80 : 0xC0);
+		// The top two bits of the first byte say how many bytes the number takes.
+		switch (prefix) {
+		case 2:
+			datagram[0] |= 0x40;
+			break;
+		case 4:
+			datagram[0] |= (byte)0x80;
+			break;
+		case 8:
+			datagram[0] |= (byte)0xC0;
+			break;
+		default:
+			// One byte: both bits stay clear.
+		}
 		System.arraycopy(data, offset, datagram, prefix, length);
 		return http3.connection.sendDatagram(datagram, 0, prefix + length);
 	}
@@ -169,6 +184,12 @@ final class WtSession implements WebTransportSession {
 		for (WtStream stream : new ArrayList<>(streams))
 			stream.sessionGone(tellPeer);
 		streams.clear();
+	}
+
+	@Override
+	public void setSendScheduler (WebTransportSendScheduler scheduler) {
+		this.scheduler = scheduler;
+		http3.schedulingChanged();
 	}
 
 	@Override

@@ -23,6 +23,9 @@ public class QuicEngineConfig {
 	 */
 	public byte[][] trustedCertificates;
 
+	/** Shapes the Connection IDs the engine gives its connections. If null, they are entirely random. */
+	public ConnectionIdGenerator connectionIdGenerator;
+
 	/** How long a connection may go without hearing from its peer before it is closed. */
 	public long idleTimeoutMillis = 30_000;
 	/** How long a connection may take to be established before it is given up on. */

@@ -19,6 +19,7 @@ final class WtStream implements WebTransportStream {
 	private ByteArrayOutputStream waitingData;
 	private boolean waitingFinished;
 
+	private Object userObject;
 	private boolean readDone, writeDone;
 	private boolean readStopped;
 	/** The stream is over: it was turned away, or its session ended. */
@@ -28,6 +29,18 @@ final class WtStream implements WebTransportStream {
 		this.http3 = http3;
 		this.engineStream = engineStream;
 		this.local = local;
+		// How the stream is found again when the engine asks which of its streams to send from.
+		if (engineStream != null) engineStream.setUserObject(this);
+	}
+
+	@Override
+	public Object getUserObject () {
+		return userObject;
+	}
+
+	@Override
+	public void setUserObject (Object userObject) {
+		this.userObject = userObject;
 	}
 
 	/** For a stream this side opens: what to give the engine as the stream's listener. */

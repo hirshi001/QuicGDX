@@ -6,6 +6,8 @@ dependencies {
     compileOnly(libs.gdx.backend.gwt)
 
     testImplementation(libs.gdx.backend.gwt)
+    // The scenario the browser clients are tested with.
+    testImplementation(testFixtures(project(":web")))
     // The GWT compiler works from Java source, so it needs libGDX's as well as its classes.
     gwtCompiler(libs.gwt.dev)
     gwtCompiler(libs.gdx.backend.gwt)
@@ -13,15 +15,12 @@ dependencies {
     gwtCompiler(variantOf(libs.gdx) { classifier("sources") })
 }
 
-// The scenario the browser clients are tested with is shared, and lives with the code it tests.
-the<SourceSetContainer>()["test"].java.srcDir("../web/src/test/java")
-
 // Compiles the browser test page with GWT. It is served, and its results collected, by
 // :server:browserClientTestServer.
 val browserTestDir = layout.buildDirectory.dir("browser-test")
 val gwtSources = files(
     "src/main/java", "src/main/resources", "src/test/java", "src/test/resources",
-    "../web/src/main/java", "../web/src/main/resources", "../web/src/test/java",
+    "../web/src/main/java", "../web/src/main/resources", "../web/src/testFixtures/java",
     "../core/src/main/java", "../core/src/main/resources",
 )
 tasks.register<JavaExec>("browserTestCompile") {

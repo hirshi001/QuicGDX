@@ -57,7 +57,16 @@ public final class NativeQuicEngine implements QuicEngine {
 	EngineAcceptor acceptor;
 	private final HashMap<ConnectionId, NativeEngineConnection> routes = new HashMap<>();
 	private final ArrayList<NativeEngineConnection> connections = new ArrayList<>();
+	final ConnectionIdGenerator connectionIdGenerator;
 	private final ArrayList<NativeEngineConnection> advancing = new ArrayList<>();
+	/** The connections the next advance must visit, each once. */
+	private final ArrayList<NativeEngineConnection> waiting = new ArrayList<>();
+	private final ArrayList<NativeEngineConnection> heldBack = new ArrayList<>();
+	/** Above zero while {@code receive} or {@code advance} is running. */
+	private int busy;
+	private Runnable wakeListener;
+	private NativeEngineConnection[] timers = new NativeEngineConnection[16];
+	private int timerCount;
 
 	private final ByteBuffer sendBuffer = ByteBuffer.allocateDirect(SEND_BUFFER_SIZE);
 	private final ByteBuffer receiveBuffer = ByteBuffer.allocateDirect(RECEIVE_BUFFER_SIZE);
@@ -82,6 +91,7 @@ public final class NativeQuicEngine implements QuicEngine {
 		maxStreamData = config.maxStreamData;
 		maxStreams = config.maxStreams;
 		trustedCertificates = config.trustedCertificates;
+		connectionIdGenerator = config.connectionIdGenerator;
 
 		if ((config.certificateChainPem == null) != (config.privateKeyPem == null))
 			throw new IllegalArgumentException("A certificate and its private key must be given together");
@@ -235,11 +245,28 @@ public final class NativeQuicEngine implements QuicEngine {
 		int length = NativeConnection.initialConnectionId(connection.handle, initial);
 		ConnectionId connectionId = new ConnectionId(java.util.Arrays.copyOf(initial, length));
 		route(connectionId, connection);
+		connection.listIndex = connections.size();
 		connections.add(connection);
+		// It has a first packet to send, or a first one to answer.
+		needsAdvance(connection);
+	}
+
+	@Override
+	public void setWakeListener (Runnable listener) {
+		wakeListener = listener;
 	}
 
 	@Override
 	public void receive (SocketAddress from, ByteBuffer packet, long nowNanos) {
+		busy++;
+		try {
+			receiveNow(from, packet, nowNanos);
+		} finally {
+			busy--;
+		}
+	}
+
+	private void receiveNow (SocketAddress from, ByteBuffer packet, long nowNanos) {
 		checkUsable();
 		long now = toNativeTime(nowNanos);
 		int length = packet.remaining();
@@ -282,6 +309,8 @@ public final class NativeQuicEngine implements QuicEngine {
 		} finally {
 			nativeDepth--;
 		}
+		// What arrived may call for an answer, and has moved the connection's timers.
+		needsAdvance(connection);
 		if (rv == Ngtcp2.ERR_DRAINING) {
 			closedByPeer(connection);
 		} else if (rv == Ngtcp2.ERR_DROP_CONN) {
@@ -339,30 +368,148 @@ public final class NativeQuicEngine implements QuicEngine {
 	}
 
 	@Override
+	public int connectionCount () {
+		return connections.size();
+	}
+
+	@Override
 	public long advance (long nowNanos, DatagramTransport transport) {
+		busy++;
+		try {
+			return advanceNow(nowNanos, transport);
+		} finally {
+			busy--;
+		}
+	}
+
+	private long advanceNow (long nowNanos, DatagramTransport transport) {
 		checkUsable();
 		long now = toNativeTime(nowNanos);
 
 		while (!queuedPackets.isEmpty())
 			transport.send(queuedAddresses.remove(), ByteBuffer.wrap(queuedPackets.remove()));
 
-		long next = Long.MAX_VALUE;
-		// Connections can close, and so leave the list, while it is being gone through.
-		advancing.clear();
-		advancing.addAll(connections);
-		for (NativeEngineConnection connection : advancing) {
-			if (connection.handle == 0) continue;
-			long expiry = advance(connection, now, transport);
-			if (expiry < next) next = expiry;
+		// Connections whose schedulers kept something back are asked again each time, as what they were waiting for is
+		// theirs to know.
+		for (int i = 0, n = heldBack.size(); i < n; i++) {
+			NativeEngineConnection held = heldBack.get(i);
+			held.heldBack = false;
+			needsAdvance(held);
 		}
-		advancing.clear();
+		heldBack.clear();
 
-		// A listener that closed a connection during this call is owed a prompt second one to carry it out.
-		for (NativeEngineConnection connection : connections)
-			if (connection.closeRequested) next = now;
+		// Only connections with something to do are visited: those whose timers have run out, and those that have
+		// received a packet or been used by the application since they were last here.
+		while (timerCount > 0 && timers[0].deadline <= now) {
+			NativeEngineConnection due = timers[0];
+			setDeadline(due, Long.MAX_VALUE);
+			needsAdvance(due);
+		}
+		// Listeners called along the way can give connections more to do, and close them.
+		advancing.clear();
+		advancing.addAll(waiting);
+		waiting.clear();
+		int done = 0;
+		try {
+			for (; done < advancing.size(); done++) {
+				NativeEngineConnection connection = advancing.get(done);
+				connection.waiting = false;
+				if (connection.handle == 0) continue;
+				long expiry = advance(connection, now, transport);
+				if (connection.handle == 0) continue;
+				if (expiry <= now)
+					needsAdvance(connection);
+				else
+					setDeadline(connection, expiry);
+			}
+		} finally {
+			// If the transport failed, those not reached are still owed their turn.
+			for (int i = done; i < advancing.size(); i++) {
+				NativeEngineConnection connection = advancing.get(i);
+				connection.waiting = false;
+				needsAdvance(connection);
+			}
+			advancing.clear();
+		}
 
 		rethrowListenerFailure();
-		return next == Long.MAX_VALUE ? Long.MAX_VALUE : next - TIME_ORIGIN + timeBase;
+		// Anything waiting now was put there during this call, and is owed a prompt second one.
+		if (!waiting.isEmpty()) return nowNanos;
+		return timerCount == 0 ? Long.MAX_VALUE : timers[0].deadline - TIME_ORIGIN + timeBase;
+	}
+
+	/** Has the next call to advance visit a connection, without counting as a reason to call it sooner. */
+	void heldBack (NativeEngineConnection connection) {
+		if (connection.heldBack) return;
+		connection.heldBack = true;
+		heldBack.add(connection);
+	}
+
+	/** Has the next advance visit a connection. Called whenever one is given something that may need sending. */
+	void needsAdvance (NativeEngineConnection connection) {
+		if (connection.waiting || connection.handle == 0) return;
+		connection.waiting = true;
+		waiting.add(connection);
+		// Inside receive and advance the caller is about to find out anyway.
+		if (busy == 0 && wakeListener != null) wakeListener.run();
+	}
+
+	/**
+	 * Sets the native time at which a connection is next visited even if nothing happens to it, or with
+	 * {@link Long#MAX_VALUE} that it is not. The connections with such times are kept as a binary heap, soonest first.
+	 */
+	private void setDeadline (NativeEngineConnection connection, long deadline) {
+		int index = connection.timerIndex;
+		if (deadline == Long.MAX_VALUE) {
+			if (index < 0) return;
+			connection.timerIndex = -1;
+			NativeEngineConnection last = timers[--timerCount];
+			timers[timerCount] = null;
+			if (last == connection) return;
+			timers[index] = last;
+			last.timerIndex = index;
+			siftUp(last);
+			siftDown(last);
+			return;
+		}
+		connection.deadline = deadline;
+		if (index < 0) {
+			if (timerCount == timers.length) timers = java.util.Arrays.copyOf(timers, timerCount * 2);
+			connection.timerIndex = timerCount;
+			timers[timerCount++] = connection;
+		}
+		siftUp(connection);
+		siftDown(connection);
+	}
+
+	private void siftUp (NativeEngineConnection connection) {
+		int index = connection.timerIndex;
+		while (index > 0) {
+			int parent = (index - 1) >>> 1;
+			NativeEngineConnection above = timers[parent];
+			if (above.deadline <= connection.deadline) break;
+			timers[index] = above;
+			above.timerIndex = index;
+			index = parent;
+		}
+		timers[index] = connection;
+		connection.timerIndex = index;
+	}
+
+	private void siftDown (NativeEngineConnection connection) {
+		int index = connection.timerIndex;
+		while (true) {
+			int child = 2 * index + 1;
+			if (child >= timerCount) break;
+			if (child + 1 < timerCount && timers[child + 1].deadline < timers[child].deadline) child++;
+			NativeEngineConnection below = timers[child];
+			if (below.deadline >= connection.deadline) break;
+			timers[index] = below;
+			below.timerIndex = index;
+			index = child;
+		}
+		timers[index] = connection;
+		connection.timerIndex = index;
 	}
 
 	/** Returns the native time at which the connection next needs attention, or {@link Long#MAX_VALUE}. */
@@ -406,6 +553,9 @@ public final class NativeQuicEngine implements QuicEngine {
 
 		for (int i = 0; i < MAX_PACKETS_PER_ADVANCE; i++) {
 			int length;
+			connection.planPacket();
+			// A scheduler is the application's code, and may have closed the connection.
+			if (connection.closeRequested) return now;
 			nativeDepth++;
 			try {
 				length = NativeConnection.write(handle, sendBuffer, 0, SEND_BUFFER_SIZE, now);
@@ -458,7 +608,13 @@ public final class NativeQuicEngine implements QuicEngine {
 		for (ConnectionId connectionId : connection.connectionIds)
 			if (routes.get(connectionId) == connection) routes.remove(connectionId);
 		connection.connectionIds.clear();
-		connections.remove(connection);
+		setDeadline(connection, Long.MAX_VALUE);
+		// The last takes its place, which unlike closing the gap costs the same however many there are.
+		NativeEngineConnection last = connections.remove(connections.size() - 1);
+		if (last != connection) {
+			connections.set(connection.listIndex, last);
+			last.listIndex = connection.listIndex;
+		}
 		long handle = connection.handle;
 		connection.handle = 0;
 		NativeConnection.free(handle);

@@ -35,6 +35,8 @@ public final class NativeQuicClient implements QuicClient {
 	private final ArrayList<QuicConnectionAdapter> failed = new ArrayList<>();
 	private final ArrayList<String> failures = new ArrayList<>();
 	private boolean disposed;
+	private long nextUpdateNanos = Long.MAX_VALUE;
+	private Runnable wakeListener;
 
 	public NativeQuicClient () {
 		this(new QuicEngineConfig());
@@ -71,6 +73,7 @@ public final class NativeQuicClient implements QuicClient {
 		if (peer.isUnresolved()) {
 			failed.add(adapter);
 			failures.add("The address of " + options.host + " could not be found");
+			if (wakeListener != null) wakeListener.run();
 			return adapter;
 		}
 		EngineConnectOptions engineOptions = new EngineConnectOptions(options.host);
@@ -94,7 +97,27 @@ public final class NativeQuicClient implements QuicClient {
 			buffer.flip();
 			engine.receive(from, buffer, System.nanoTime());
 		}
-		engine.advance(System.nanoTime(), transport);
+		nextUpdateNanos = engine.advance(System.nanoTime(), transport);
+	}
+
+	/**
+	 * When {@link #update()} next has something to do even if nothing arrives, as {@link System#nanoTime()} would say, or
+	 * {@link Long#MAX_VALUE} for never. For a caller that would rather sleep than call {@code update()} every frame; see
+	 * {@link #setWakeListener}.
+	 */
+	public long nextUpdateNanos () {
+		return failed.isEmpty() ? nextUpdateNanos : System.nanoTime();
+	}
+
+	/**
+	 * Sets something to be told when the client is given work between updates, such as a new connection or a write to a
+	 * stream, so that a caller sleeping until {@link #nextUpdateNanos()} knows to call {@link #update()} sooner. It is
+	 * called on the thread that did the work, possibly many times before the next update, and must not call back into the
+	 * client. This takes over the engine's own wake listener. May be null.
+	 */
+	public void setWakeListener (Runnable listener) {
+		wakeListener = listener;
+		engine.setWakeListener(listener);
 	}
 
 	/** Closes every connection, telling the servers and the listeners, and frees the client's socket and native memory. */

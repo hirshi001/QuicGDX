@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
@@ -109,6 +110,7 @@ class NativeQuicServerTest {
 
 	private NativeQuicServer server;
 	private NativeQuicClient client;
+	private LoopbackClient clientParts;
 	private final Recorder serverSide = new Recorder();
 	private final Recorder clientSide = new Recorder();
 	private final QuicServerConfig config = new QuicServerConfig();
@@ -125,7 +127,7 @@ class NativeQuicServerTest {
 
 	@AfterEach
 	void dispose () {
-		if (client != null) client.dispose();
+		if (clientParts != null) clientParts.dispose();
 		if (server != null) server.dispose();
 		if (browserEngine != null) browserEngine.dispose();
 		if (browserTransport != null) browserTransport.dispose();
@@ -135,12 +137,14 @@ class NativeQuicServerTest {
 		config.bindAddress = "127.0.0.1";
 		config.certificateChainPem = certificate.certificatePem;
 		config.privateKeyPem = certificate.privateKeyPem;
-		server = new NativeQuicServer(config);
+		server = NativeQuicServer.create(config);
 		server.setAcceptor(connection -> {
 			serverSide.connection = connection;
 			return serverSide;
 		});
-		client = new NativeQuicClient();
+		server.start();
+		clientParts = new LoopbackClient();
+		client = clientParts.client;
 	}
 
 	private ConnectOptions options () {
@@ -285,7 +289,8 @@ class NativeQuicServerTest {
 		assertNotNull(serverSide.closed);
 		assertFalse(serverSide.closed.byPeer);
 		NativeQuicServer disposed = server;
-		server = new NativeQuicServer(config);
+		server = NativeQuicServer.create(config);
+		server.start();
 		await( () -> clientSide.closed != null);
 		assertTrue(clientSide.closed.byPeer);
 		assertEquals("server closed", clientSide.closed.message);
@@ -305,7 +310,28 @@ class NativeQuicServerTest {
 
 	@Test
 	void aServerNeedsACertificate () {
-		assertThrows(IllegalArgumentException.class, () -> new NativeQuicServer(new QuicServerConfig()));
+		assertThrows(IllegalArgumentException.class, () -> NativeQuicServer.create(new QuicServerConfig()));
+	}
+
+	@Test
+	void aServerMustBeStartedBeforeItIsUpdated () {
+		QuicServerConfig config = new QuicServerConfig(0, certificate.certificatePem, certificate.privateKeyPem);
+		NativeQuicServer unstarted = NativeQuicServer.create(config);
+		// The socket is bound already, so the port is known.
+		assertTrue(unstarted.port() > 0);
+		assertThrows(IllegalStateException.class, unstarted::update);
+		unstarted.start();
+
+		// A port in use is found out on creating.
+		QuicServerConfig taken = new QuicServerConfig(unstarted.port(), certificate.certificatePem, certificate.privateKeyPem);
+		assertThrows(RuntimeException.class, () -> NativeQuicServer.create(taken));
+		unstarted.update();
+		assertThrows(IllegalStateException.class, unstarted::start);
+		unstarted.dispose();
+		assertThrows(IllegalStateException.class, unstarted::start);
+
+		// One that is never started can still be disposed.
+		NativeQuicServer.create(config).dispose();
 	}
 
 	// --- WebTransport, as a browser would ---
@@ -433,6 +459,88 @@ class NativeQuicServerTest {
 		await( () -> browser.closed != null);
 		assertEquals(EngineCloseReason.Kind.CONNECT_FAILED, browser.closed.kind);
 		assertNull(serverSide.connection);
+	}
+
+	// --- The order of sending ---
+
+	/** Has the server open three streams, write as much to each, and send the highest-numbered first. */
+	private void sendThreeStreamsHighestFirst (QuicConnection connection) {
+		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
+			assertSame(connection, c);
+			QuicStream best = ready.get(0);
+			for (QuicStream stream : ready)
+				if ((Integer)stream.getUserObject() > (Integer)best.getUserObject()) best = stream;
+			return best;
+		});
+		for (int tag = 0; tag < 3; tag++) {
+			byte[] payload = new byte[300_000];
+			java.util.Arrays.fill(payload, (byte)tag);
+			QuicStream stream = connection.openStream(false, null);
+			assertNull(stream.getUserObject());
+			stream.setUserObject(tag);
+			stream.write(payload, 0, payload.length);
+			stream.finish();
+		}
+	}
+
+	@Test
+	void aSchedulerOrdersWhatTheServerSendsAClient () {
+		start();
+		List<Integer> finished = new ArrayList<>();
+		client.connect(options(), new ConnectionListener() {
+			@Override
+			public StreamListener onStreamOpened (QuicConnection connection, QuicStream stream) {
+				return new StreamListener() {
+					int tag;
+
+					@Override
+					public void onData (QuicStream s, byte[] data, int offset, int length) {
+						tag = data[offset];
+					}
+
+					@Override
+					public void onFinished (QuicStream s) {
+						finished.add(tag);
+					}
+				};
+			}
+		});
+		await( () -> serverSide.connection != null);
+		sendThreeStreamsHighestFirst(serverSide.connection);
+		await( () -> finished.size() == 3);
+		assertEquals(java.util.Arrays.asList(2, 1, 0), finished);
+	}
+
+	@Test
+	void aSchedulerOrdersWhatTheServerSendsABrowser () {
+		start();
+		List<Integer> finished = new ArrayList<>();
+		WebTransportSession session = connectBrowser(new WebTransportSessionListener() {
+			@Override
+			public WebTransportStreamListener onStreamOpened (WebTransportSession s, WebTransportStream stream) {
+				return new WebTransportStreamListener() {
+					int tag;
+
+					@Override
+					public void onData (WebTransportStream st, byte[] data, int offset, int length) {
+						tag = data[offset];
+					}
+
+					@Override
+					public void onFinished (WebTransportStream st) {
+						finished.add(tag);
+					}
+				};
+			}
+		});
+		await( () -> session.isOpen() && serverSide.connection != null);
+		sendThreeStreamsHighestFirst(serverSide.connection);
+		await( () -> finished.size() == 3);
+		assertEquals(java.util.Arrays.asList(2, 1, 0), finished);
+		// The session is none the worse for it.
+		serverSide.connection.setSendScheduler(null);
+		assertTrue(serverSide.connection.sendDatagram(bytes("still here"), 0, 10));
+		assertTrue(session.isOpen());
 	}
 
 	@Test

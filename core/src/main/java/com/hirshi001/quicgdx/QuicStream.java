@@ -48,4 +48,12 @@ public interface QuicStream {
 	 * @param errorCode an application-defined code that is sent to the peer, 0 or greater
 	 */
 	void stopReading (int errorCode);
+
+	/**
+	 * An object the application has associated with this stream, such as what it is being used for or its priority for a
+	 * {@link SendScheduler}. Null until one is set.
+	 */
+	Object getUserObject ();
+
+	void setUserObject (Object userObject);
 }

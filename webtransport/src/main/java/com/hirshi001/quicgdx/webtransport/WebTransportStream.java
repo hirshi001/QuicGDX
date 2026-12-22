@@ -43,4 +43,9 @@ public interface WebTransportStream {
 	 * @param errorCode an application-defined code that is sent to the peer, from 0 to 4294967295
 	 */
 	void stopReading (long errorCode);
+
+	/** An object associated with this stream by whoever is using it. */
+	Object getUserObject ();
+
+	void setUserObject (Object userObject);
 }

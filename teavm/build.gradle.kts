@@ -5,6 +5,8 @@ dependencies {
     compileOnly(libs.teavm.jso)
 
     testImplementation(libs.teavm.jso)
+    // The scenario the browser clients are tested with.
+    testImplementation(testFixtures(project(":web")))
     teavmCompiler(libs.teavm.cli)
 }
 
@@ -12,9 +14,6 @@ tasks.withType<JavaCompile>().configureEach {
     // TeaVM's annotations refer to an annotation library that is not needed to use them.
     options.compilerArgs.add("-Xlint:-classfile")
 }
-
-// The scenario the browser clients are tested with is shared, and lives with the code it tests.
-the<SourceSetContainer>()["test"].java.srcDir("../web/src/test/java")
 
 // Compiles the browser test page with TeaVM. It is served, and its results collected, by
 // :server:browserClientTestServer.

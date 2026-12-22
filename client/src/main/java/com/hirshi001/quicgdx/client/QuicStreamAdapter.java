@@ -43,6 +43,18 @@ final class QuicStreamAdapter implements QuicStream, EngineStreamListener {
 		stream.write(data, offset, length);
 	}
 
+	private Object userObject;
+
+	@Override
+	public Object getUserObject () {
+		return userObject;
+	}
+
+	@Override
+	public void setUserObject (Object userObject) {
+		this.userObject = userObject;
+	}
+
 	@Override
 	public long bufferedBytes () {
 		return stream.bufferedBytes();

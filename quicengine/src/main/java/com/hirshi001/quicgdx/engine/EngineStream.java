@@ -54,4 +54,9 @@ public interface EngineStream {
 	 * @param errorCode an application-defined code that is sent to the peer, 0 or greater
 	 */
 	void stopReading (long errorCode);
+
+	/** An object associated with this stream by whoever is using it. */
+	Object getUserObject ();
+
+	void setUserObject (Object userObject);
 }

@@ -3,6 +3,7 @@ package com.hirshi001.quicgdx.web;
 import java.util.ArrayList;
 import java.util.HashMap;
 
+import com.hirshi001.quicgdx.SendScheduler;
 import com.hirshi001.quicgdx.CloseReason;
 import com.hirshi001.quicgdx.ConnectOptions;
 import com.hirshi001.quicgdx.ConnectionListener;
@@ -101,6 +102,11 @@ public abstract class WebQuicClient implements QuicClient {
 		Connection (WebTransportBridge bridge, ConnectionListener listener) {
 			this.bridge = bridge;
 			this.listener = listener;
+		}
+
+		/** Does nothing: a browser sends in an order of its own choosing. */
+		@Override
+		public void setSendScheduler (SendScheduler scheduler) {
 		}
 
 		void update () {
@@ -321,6 +327,18 @@ public abstract class WebQuicClient implements QuicClient {
 			// Data for a stream the peer has stopped, or that has gone with its connection, has nowhere to go.
 			if (stoppedByPeer || !connection.isLive() || length == 0) return;
 			connection.bridge.write(id, data, offset, length);
+		}
+
+		private Object userObject;
+
+		@Override
+		public Object getUserObject () {
+			return userObject;
+		}
+
+		@Override
+		public void setUserObject (Object userObject) {
+			this.userObject = userObject;
 		}
 
 		@Override

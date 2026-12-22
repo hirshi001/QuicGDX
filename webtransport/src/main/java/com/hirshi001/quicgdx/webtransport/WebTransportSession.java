@@ -53,6 +53,12 @@ public interface WebTransportSession {
 	 */
 	void close (long errorCode, String reason);
 
+	/**
+	 * Sets what decides the order in which the session's streams and datagrams are sent when not everything can be at
+	 * once, or with null restores the usual order.
+	 */
+	void setSendScheduler (WebTransportSendScheduler scheduler);
+
 	/** An object the application has associated with this session, such as its player. */
 	Object getUserObject ();
 

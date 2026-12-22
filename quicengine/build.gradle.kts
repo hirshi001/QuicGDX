@@ -12,3 +12,13 @@ tasks.test {
     // Newer JDKs warn when a library is loaded without this. The JNI checker catches misuse of the native interface.
     jvmArgs("--enable-native-access=ALL-UNNAMED", "-Xcheck:jni")
 }
+
+val testRuntime = the<SourceSetContainer>()["test"].runtimeClasspath
+tasks.register<JavaExec>("benchmark") {
+    group = "verification"
+    description = "Measures the engine's cost per tick with many connections. Arguments: [connections]."
+    dependsOn(":ngtcp2:jnigenBuildHost", ":ngtcp2:jnigenPackageAllDesktop")
+    classpath = testRuntime
+    mainClass.set("com.hirshi001.quicgdx.engine.EngineBenchmark")
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+}

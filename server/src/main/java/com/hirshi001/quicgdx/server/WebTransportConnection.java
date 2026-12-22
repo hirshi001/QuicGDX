@@ -1,5 +1,12 @@
 package com.hirshi001.quicgdx.server;
 
+import com.hirshi001.quicgdx.client.SendBudgetAdapter;
+import com.hirshi001.quicgdx.engine.EngineSendBudget;
+import com.hirshi001.quicgdx.SendScheduler;
+import java.util.AbstractList;
+import java.util.List;
+import java.util.RandomAccess;
+import java.util.ArrayList;
 import com.hirshi001.quicgdx.ConnectionListener;
 import com.hirshi001.quicgdx.Protocol;
 import com.hirshi001.quicgdx.QuicConnection;
@@ -18,6 +25,10 @@ final class WebTransportConnection implements QuicConnection, WebTransportSessio
 	final WebTransportSession session;
 	ConnectionListener listener;
 	private Object userObject;
+
+	private SendScheduler scheduler;
+	private final SendBudgetAdapter sendBudget = new SendBudgetAdapter();
+	private final ReadyStreams readyStreams = new ReadyStreams();
 
 	private boolean closeRequested;
 	long closeErrorCode;
@@ -43,6 +54,7 @@ final class WebTransportConnection implements QuicConnection, WebTransportSessio
 		if (!isConnected()) throw new IllegalStateException("The connection is closed");
 		Stream stream = new Stream(listener);
 		stream.stream = session.openStream(bidirectional, stream);
+		stream.stream.setUserObject(stream);
 		return stream;
 	}
 
@@ -70,6 +82,54 @@ final class WebTransportConnection implements QuicConnection, WebTransportSessio
 	}
 
 	@Override
+	public void setSendScheduler (SendScheduler scheduler) {
+		this.scheduler = scheduler;
+		session.setSendScheduler(scheduler == null ? null : this::firstToSend);
+	}
+
+	/** The session's scheduler: asks the application's, in terms of the streams the application knows. */
+	private WebTransportStream firstToSend (WebTransportSession session, List<WebTransportStream> ready,
+		boolean datagramWaiting, EngineSendBudget budget) {
+		SendScheduler current = scheduler;
+		if (current == null) return null;
+		readyStreams.ready = ready;
+		sendBudget.budget = budget;
+		try {
+			QuicStream chosen = current.next(this, readyStreams, datagramWaiting, sendBudget);
+			return chosen instanceof Stream && chosen.connection() == this ? ((Stream)chosen).stream : null;
+		} finally {
+			readyStreams.ready = null;
+		}
+	}
+
+	/** The session's list of streams, seen as the application's: each stream's user object is its adapter. Not a copy. */
+	private static final class ReadyStreams extends AbstractList<QuicStream> implements RandomAccess {
+		List<WebTransportStream> ready;
+
+		@Override
+		public QuicStream get (int index) {
+			return (QuicStream)ready.get(index).getUserObject();
+		}
+
+		@Override
+		public int size () {
+			return ready.size();
+		}
+
+		@Override
+		public int indexOf (Object stream) {
+			for (int i = 0, n = ready.size(); i < n; i++)
+				if (ready.get(i).getUserObject() == stream) return i;
+			return -1;
+		}
+
+		@Override
+		public boolean contains (Object stream) {
+			return indexOf(stream) >= 0;
+		}
+	}
+
+	@Override
 	public Object getUserObject () {
 		return userObject;
 	}
@@ -86,6 +146,7 @@ final class WebTransportConnection implements QuicConnection, WebTransportSessio
 		if (listener == null || closeRequested) return null;
 		Stream adapter = new Stream(null);
 		adapter.stream = stream;
+		stream.setUserObject(adapter);
 		adapter.listener = listener.onStreamOpened(this, adapter);
 		return adapter.listener == null ? null : adapter;
 	}
@@ -132,6 +193,18 @@ final class WebTransportConnection implements QuicConnection, WebTransportSessio
 		@Override
 		public void write (byte[] data, int offset, int length) {
 			stream.write(data, offset, length);
+		}
+
+		private Object userObject;
+
+		@Override
+		public Object getUserObject () {
+			return userObject;
+		}
+
+		@Override
+		public void setUserObject (Object userObject) {
+			this.userObject = userObject;
 		}
 
 		@Override

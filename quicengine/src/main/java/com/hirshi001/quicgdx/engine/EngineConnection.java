@@ -45,6 +45,12 @@ public interface EngineConnection {
 	 */
 	void close (long errorCode, String reason);
 
+	/**
+	 * Sets what decides the order in which the connection's streams and datagrams are sent when not everything can be at
+	 * once, or with null restores the usual order.
+	 */
+	void setSendScheduler (EngineSendScheduler scheduler);
+
 	/** An object the application has associated with this connection, such as its player. */
 	Object getUserObject ();
 

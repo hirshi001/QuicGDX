@@ -1,5 +1,11 @@
 package com.hirshi001.quicgdx.client;
 
+import com.hirshi001.quicgdx.engine.EngineSendBudget;
+import com.hirshi001.quicgdx.SendScheduler;
+import java.util.AbstractList;
+import java.util.List;
+import java.util.RandomAccess;
+import java.util.ArrayList;
 import com.hirshi001.quicgdx.CloseReason;
 import com.hirshi001.quicgdx.ConnectionListener;
 import com.hirshi001.quicgdx.Protocol;
@@ -17,6 +23,9 @@ import com.hirshi001.quicgdx.engine.EngineStreamListener;
  * and it passes the connection's events on to a {@link ConnectionListener}.
  */
 public final class QuicConnectionAdapter implements QuicConnection, EngineConnectionListener {
+	private SendScheduler scheduler;
+	private final SendBudgetAdapter sendBudget = new SendBudgetAdapter();
+	private final ReadyStreams readyStreams = new ReadyStreams();
 	private EngineConnection connection;
 	private ConnectionListener listener;
 	private Runnable whenClosed;
@@ -35,6 +44,60 @@ public final class QuicConnectionAdapter implements QuicConnection, EngineConnec
 
 	public void attach (EngineConnection connection) {
 		this.connection = connection;
+		if (scheduler != null) connection.setSendScheduler(this::firstToSend);
+	}
+
+	@Override
+	public void setSendScheduler (SendScheduler scheduler) {
+		this.scheduler = scheduler;
+		if (connection != null) {
+			connection.setSendScheduler(scheduler == null ? null : this::firstToSend);
+		}
+	}
+
+	/** The engine's scheduler: asks the application's, in terms of the streams the application knows. */
+	private EngineStream firstToSend (EngineConnection connection, List<EngineStream> ready, boolean datagramWaiting,
+		EngineSendBudget budget) {
+		SendScheduler current = scheduler;
+		if (current == null) return null;
+		readyStreams.ready = ready;
+		sendBudget.budget = budget;
+		try {
+			QuicStream chosen = current.next(this, readyStreams, datagramWaiting, sendBudget);
+			return chosen instanceof QuicStreamAdapter && chosen.connection() == this ? ((QuicStreamAdapter)chosen).stream : null;
+		} finally {
+			readyStreams.ready = null;
+		}
+	}
+
+	/**
+	 * The engine's list of streams, seen as the application's: each stream's user object is its adapter. Nothing is copied,
+	 * which matters as the scheduler is asked for every packet, and often several times.
+	 */
+	private static final class ReadyStreams extends AbstractList<QuicStream> implements RandomAccess {
+		List<EngineStream> ready;
+
+		@Override
+		public QuicStream get (int index) {
+			return (QuicStream)ready.get(index).getUserObject();
+		}
+
+		@Override
+		public int size () {
+			return ready.size();
+		}
+
+		@Override
+		public int indexOf (Object stream) {
+			for (int i = 0, n = ready.size(); i < n; i++)
+				if (ready.get(i).getUserObject() == stream) return i;
+			return -1;
+		}
+
+		@Override
+		public boolean contains (Object stream) {
+			return indexOf(stream) >= 0;
+		}
 	}
 
 	public void setListener (ConnectionListener listener) {
@@ -82,6 +145,7 @@ public final class QuicConnectionAdapter implements QuicConnection, EngineConnec
 		if (connection == null || closed) throw new IllegalStateException("The connection is closed");
 		QuicStreamAdapter stream = new QuicStreamAdapter(this, null, listener);
 		stream.stream = connection.openStream(bidirectional, stream);
+		stream.stream.setUserObject(stream);
 		return stream;
 	}
 
@@ -122,6 +186,7 @@ public final class QuicConnectionAdapter implements QuicConnection, EngineConnec
 	public EngineStreamListener onStreamOpened (EngineConnection connection, EngineStream stream) {
 		if (listener == null) return null;
 		QuicStreamAdapter adapter = new QuicStreamAdapter(this, stream, null);
+		stream.setUserObject(adapter);
 		adapter.listener = listener.onStreamOpened(this, adapter);
 		return adapter.listener == null ? null : adapter;
 	}

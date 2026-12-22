@@ -18,6 +18,8 @@ connections (browsers), and clients share a single API.
 | `web`    | `quicgdx-web`    | 8    | What the two browser clients share.                        |
 | `gwt`    | `quicgdx-gwt`    | 8    | `GwtQuicClient`: browser client for the libGDX GWT backend. |
 | `teavm`  | `quicgdx-teavm`  | 11   | `TeaVmQuicClient`: browser client for the TeaVM backend.   |
+| `netty`  | `quicgdx-netty`  | 17   | Servers and clients on Netty event loops. Optional.        |
+| `examples` | not published | 17   | A chat room showing the library in use.                    |
 
 The `core`, `web` and `gwt` jars include their Java sources, as the GWT compiler
 requires. GWT projects inherit `com.hirshi001.quicgdx.gwt.QuicGdxGwt`.
@@ -28,11 +30,12 @@ A server, which serves desktop, Android and browser clients alike:
 
 ```java
 SelfSignedCertificate certificate = SelfSignedCertificate.generate("localhost", 14);
-QuicServer server = new NativeQuicServer(new QuicServerConfig(7777, certificate.certificatePem, certificate.privateKeyPem));
+QuicServer server = NativeQuicServer.create(new QuicServerConfig(7777, certificate.certificatePem, certificate.privateKeyPem));
 server.setAcceptor(connection -> new ConnectionListener() {
     public StreamListener onStreamOpened (QuicConnection c, QuicStream stream) { ... }
     public void onDatagram (QuicConnection c, byte[] data, int offset, int length) { ... }
 });
+server.start();
 // every tick:
 server.update();
 ```
@@ -51,6 +54,122 @@ client.update();
 
 Everything happens inside `update()`, including every call to a listener, and
 no threads are used.
+
+## Choosing what is sent first
+
+When a connection has more to send than the network will take at once, it
+sends datagrams first and then gives each stream a turn. A `SendScheduler`
+replaces that with any rule you like. It is asked before each packet which of
+the streams with data waiting should go first:
+
+```java
+connection.setSendScheduler((c, ready, datagramWaiting, budget) -> {
+    if (datagramWaiting) return null;          // null: the usual order, datagrams first
+    QuicStream best = null;                    // ready is empty when only a datagram is waiting
+    for (QuicStream stream : ready)
+        if (best == null || priorityOf(stream) > priorityOf(best)) best = stream;
+    return best;
+});
+```
+
+The scheduler is asked again for the same packet until it returns null or
+the packet is full, so one packet can carry something of several streams.
+`budget.limit(n)` caps how many bytes the stream it returns gets, and
+`budget.remaining()` says roughly how much room is left:
+
+```java
+connection.setSendScheduler((c, ready, datagramWaiting, budget) -> {
+    if (!ready.contains(voice)) return null;   // had its share of this packet; the rest in turn
+    budget.limit(400);                          // voice gets some of every packet, never all of one
+    return voice;
+});
+```
+
+The scheduler is asked whenever anything of yours could be sent, even one
+stream on its own, because it may also decide to send nothing yet.
+`budget.hold()` keeps everything else out of the packet, and with no stream
+named, sends nothing of yours at all. What is held stays queued, and the
+scheduler is asked again at the next `update()`:
+
+```java
+connection.setSendScheduler((c, ready, datagramWaiting, budget) -> {
+    if (paused) budget.hold();
+    return null;
+});
+```
+
+It works for raw QUIC connections on both sides and for the server's side of
+WebTransport connections. Browsers order their own sending, so there it does
+nothing. It is only asked while there is a choice to make, and it is called
+per packet, so it should be quick.
+
+## Using several processors
+
+Everything above runs on the one thread that calls `update()`. A server that
+needs more than one processor for its networking can use `ShardedQuicServer`
+instead, which runs several servers ("shards") behind one port, each on a
+thread of its own:
+
+```java
+ShardedQuicServer server = ShardedQuicServer.create(config, 4);   // 4 threads
+server.setAcceptor(connection -> myConnectionListener);
+server.start();                                                   // no update() to call
+```
+
+Each connection belongs to one shard for life, and its callbacks always come
+on that shard's thread. The rules that follow from that:
+
+- The acceptor, and anything listeners share, must be thread-safe.
+- Use a connection only on its own thread: inside its callbacks, or through
+  `server.execute(connection, task)`, which runs the task there. That is how
+  to send to one connection from another's callback or from a game thread.
+
+The number of shards can be changed while the server runs, with
+`server.setShardCount(n)`. Nobody is disconnected: added shards take a share
+of new connections, and removed ones keep the connections they have and stop
+once those have ended.
+
+It works by having each shard issue connection IDs that name it, so the
+socket's thread can tell from a packet alone which shard it is for. How an ID
+names its shard is decided by a `ConnectionIdHandler`, which can be replaced
+by passing one to `ShardedQuicServer.create`.
+
+## On Netty
+
+The optional `netty` module runs a server or client on a Netty event loop,
+with a Netty datagram channel as its socket. Nothing needs updating: packets
+are handled as they arrive and timers are scheduled on the loop.
+
+```java
+EventLoopGroup group = new NioEventLoopGroup(1);
+NettyQuicServer server = NettyQuicServer.create(config, group, NioDatagramChannel.class);
+server.setAcceptor(connection -> myConnectionListener);
+server.start();
+
+NettyQuicClient client = NettyQuicClient.create(group, NioDatagramChannel.class);
+client.connect(options, myConnectionListener);
+```
+
+Listeners are called on the channel's event loop, and connections may be
+used only there; from other threads go through
+`server.eventLoop().execute(...)`. Any Netty transport works (NIO, epoll,
+kqueue), and a `Bootstrap` can be passed instead to set channel options.
+
+## Examples
+
+The `examples` module has a chat room: one server, a desktop client and a
+browser client, the two clients sharing all their code but the line that
+makes the `QuicClient`.
+
+```
+./gradlew :examples:chatServer -q --console=plain
+```
+
+The server prints the command that starts a desktop client and the address
+of the page for a browser. Type to talk; `/ping` measures the round trip with
+a datagram, and `/quit` leaves. The sources are in
+`examples/src/main/java/com/hirshi001/quicgdx/examples/chat`, and
+`package-info.java` there says what each class is for.
 
 ## Layers
 
@@ -92,6 +211,7 @@ config.certificateChainPem = certificate.certificatePem;
 config.privateKeyPem = certificate.privateKeyPem;
 QuicEngine server = new NativeQuicEngine(config);
 server.setAcceptor(connection -> myConnectionListener);
+server.start();
 UdpTransport transport = new UdpTransport(new InetSocketAddress(7777), ReceiveMode.SINGLE);
 
 // Client: told to recognise that certificate by its hash.

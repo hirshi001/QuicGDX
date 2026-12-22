@@ -36,6 +36,14 @@ public interface ConnectionCallbacks {
 	 */
 	void onDatagram (byte[] data, int length);
 
+	/**
+	 * Called when the connection needs a Connection ID of its own, including its first, which is needed while the
+	 * connection is still being created. The array holds random bytes, and any of them may be changed; what it holds on
+	 * return is the ID. The ID is then reported through {@link #onConnectionIdIssued}, except for the first.
+	 */
+	default void onNewConnectionId (byte[] connectionId) {
+	}
+
 	/** Packets addressed to this Connection ID now belong to this connection. */
 	void onConnectionIdIssued (byte[] connectionId);
 

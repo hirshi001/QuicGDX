@@ -41,6 +41,12 @@ public interface QuicConnection {
 	 */
 	void close (int errorCode, String reason);
 
+	/**
+	 * Sets what decides the order in which the connection's streams and datagrams are sent when not everything can be at
+	 * once, or with null restores the usual order. In a browser this does nothing, as browsers decide that for themselves.
+	 */
+	void setSendScheduler (SendScheduler scheduler);
+
 	/** An object the application has associated with this connection, such as its player. */
 	Object getUserObject ();
 
