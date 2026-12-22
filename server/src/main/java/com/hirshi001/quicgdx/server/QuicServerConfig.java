@@ -1,6 +1,9 @@
 package com.hirshi001.quicgdx.server;
 
-/** How a {@link NativeQuicServer} is set up. Fields can be set directly. */
+/**
+ * How a {@link NativeQuicServer} is set up. Fields can be set directly. A {@link ShardedQuicServer} has more to set, in
+ * {@link ShardedQuicServerConfig}.
+ */
 public class QuicServerConfig {
 	/** The UDP port to listen on, or 0 for any free one, which {@link NativeQuicServer#port()} then reports. */
 	public int port;
@@ -32,13 +35,6 @@ public class QuicServerConfig {
 	 */
 	public int maxPacketSize = 1500;
 
-	/**
-	 * For a {@link ShardedQuicServer}: how many datagrams its socket's thread takes at a time before waking the shards
-	 * they are for. More means fewer wake-ups under load; a datagram waits no longer than it takes to read the rest of
-	 * its batch. From 1 to 1024.
-	 */
-	public int receiveBatchSize = 32;
-
 	public QuicServerConfig () {
 	}
 
@@ -52,7 +48,6 @@ public class QuicServerConfig {
 		webTransport = other.webTransport;
 		idleTimeoutMillis = other.idleTimeoutMillis;
 		maxPacketSize = other.maxPacketSize;
-		receiveBatchSize = other.receiveBatchSize;
 	}
 
 	public QuicServerConfig (int port, String certificateChainPem, String privateKeyPem) {

@@ -48,6 +48,8 @@ class ShardedQuicServerTest {
 
 	private ShardedQuicServer server;
 	private int receiveBatchSize = 32;
+	private int datagramPoolSize = 1024;
+	private int shardQueueSize = 8192;
 	private final List<NativeQuicClient> clients = new ArrayList<>();
 	private final List<LoopbackClient> clientParts = new ArrayList<>();
 
@@ -115,9 +117,11 @@ class ShardedQuicServerTest {
 
 	/** Starts a server that echoes streams and datagrams, noting the thread of every call. */
 	private void start () {
-		QuicServerConfig config = new QuicServerConfig(0, certificate.certificatePem, certificate.privateKeyPem);
+		ShardedQuicServerConfig config = new ShardedQuicServerConfig(0, certificate.certificatePem, certificate.privateKeyPem);
 		config.bindAddress = "127.0.0.1";
 		config.receiveBatchSize = receiveBatchSize;
+		config.datagramPoolSize = datagramPoolSize;
+		config.shardQueueSize = shardQueueSize;
 		start(config, SHARDS, new DefaultConnectionIdHandler());
 	}
 
@@ -284,6 +288,57 @@ class ShardedQuicServerTest {
 	}
 
 	@Test
+	void aShortQueueDropsWhatDoesNotFitAndQuicMakesUpForIt () {
+		// Shorter than a burst, and shorter than the pool, which is then no longer than it.
+		shardQueueSize = 8;
+		connectionsAreSpreadOverThreadsAndEachStaysOnItsOwn();
+	}
+
+	@Test
+	void theSmallestPoolLosesNothing () {
+		datagramPoolSize = 1;
+		connectionsAreSpreadOverThreadsAndEachStaysOnItsOwn();
+	}
+
+	@Test
+	void aPoolThatIsNotAPowerOfTwoLosesNothing () {
+		datagramPoolSize = 3;
+		connectionsAreSpreadOverThreadsAndEachStaysOnItsOwn();
+	}
+
+	@Test
+	void theSocketsThreadMakesNothingNewForEachDatagram () {
+		start();
+		connectClients();
+		Thread socketThread = null;
+		for (Thread thread : Thread.getAllStackTraces().keySet())
+			if (thread.getName().equals("QuicGdx-Socket-" + server.port())) socketThread = thread;
+		assertNotNull(socketThread);
+		com.sun.management.ThreadMXBean memory = (com.sun.management.ThreadMXBean)java.lang.management.ManagementFactory
+			.getThreadMXBean();
+
+		long[] perDatagram = new long[2];
+		for (int round = 0; round < 2; round++) {
+			// The first round fills whatever is kept for reuse; the second is the one that counts.
+			for (ClientSide side : clientSides)
+				side.datagrams.clear();
+			long before = memory.getThreadAllocatedBytes(socketThread.getId());
+			int each = 400;
+			byte[] datagram = new byte[1000];
+			for (int sent = 0; sent < each; sent++) {
+				for (QuicConnection connection : connections)
+					connection.sendDatagram(datagram, 0, datagram.length);
+				int wanted = sent + 1;
+				await( () -> clientSides.stream().allMatch(side -> side.datagrams.size() >= wanted));
+			}
+			perDatagram[round] = (memory.getThreadAllocatedBytes(socketThread.getId()) - before) / ((long)each * CLIENTS);
+		}
+		// A datagram here is a little over 1,000 bytes, so copying each into an array of its own would show. What is left
+		// is the sender's address, which the socket makes anew when the sender is not the one before.
+		assertTrue(perDatagram[1] < 500, perDatagram[1] + " bytes were allocated for each datagram");
+	}
+
+	@Test
 	void tasksRunOnTheConnectionsThread () {
 		start();
 		connectClients();
@@ -419,8 +474,16 @@ class ShardedQuicServerTest {
 		second.dispose();
 
 		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(config, 0));
-		QuicServerConfig badBatch = new QuicServerConfig(config), badPacket = new QuicServerConfig(config);
+		ShardedQuicServerConfig badBatch = new ShardedQuicServerConfig(config);
+		// A plain configuration is taken too, and checked as far as it goes.
+		QuicServerConfig badPacket = new QuicServerConfig(config);
 		badBatch.receiveBatchSize = 0;
+		ShardedQuicServerConfig badPool = new ShardedQuicServerConfig(config);
+		badPool.datagramPoolSize = 0;
+		ShardedQuicServerConfig badQueue = new ShardedQuicServerConfig(config);
+		badQueue.shardQueueSize = 0;
+		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(badQueue, 2));
+		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(badPool, 2));
 		badPacket.maxPacketSize = 1000;
 		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(badBatch, 2));
 		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(badPacket, 2));

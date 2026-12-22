@@ -39,8 +39,6 @@ import com.hirshi001.quicgdx.transport.UdpTransport;
 public final class ShardedQuicServer implements Disposable {
 	/** The most shards there can be, which is as many as a Connection ID can name. */
 	public static final int MAX_SHARDS = 256;
-	/** How many datagrams may wait for a shard that is busy. More than that are dropped, as a network would. */
-	private static final int QUEUE_CAPACITY = 8192;
 	/** The longest a shard sleeps when it has nothing to do, in case something it was not told of needs doing. */
 	private static final long MAX_SLEEP_NANOS = 10_000_000;
 
@@ -53,7 +51,7 @@ public final class ShardedQuicServer implements Disposable {
 
 	// What a shard's engine is made from.
 	/** A copy of what the server was made with, which shards added later are made with too. */
-	private final QuicServerConfig config;
+	private final ShardedQuicServerConfig config;
 
 	/** Guards changes to which shards there are. Never held while waiting for a thread. */
 	private final Object shardLock = new Object();
@@ -74,7 +72,9 @@ public final class ShardedQuicServer implements Disposable {
 	 * {@linkplain #start() started}.
 	 * @param shardCount how many threads to spread connections over, from 1 to {@link #MAX_SHARDS}. The number of
 	 *           processors is a reasonable most.
-	 * @throws IllegalArgumentException if the configuration has no certificate or private key
+	 * @param config a {@link ShardedQuicServerConfig} to say everything; a plain {@link QuicServerConfig} leaves what only
+	 *           a sharded server has as it is by default
+	 * @throws IllegalArgumentException if the configuration has no certificate or private key, or a value out of range
 	 */
 	public static ShardedQuicServer create (QuicServerConfig config, int shardCount) {
 		return new ShardedQuicServer(config, shardCount, new DefaultConnectionIdHandler());
@@ -86,17 +86,23 @@ public final class ShardedQuicServer implements Disposable {
 		return new ShardedQuicServer(config, shardCount, connectionIds);
 	}
 
-	private ShardedQuicServer (QuicServerConfig config, int shardCount, ConnectionIdHandler connectionIds) {
+	private ShardedQuicServer (QuicServerConfig given, int shardCount, ConnectionIdHandler connectionIds) {
 		checkCount(shardCount);
+		// A copy, so that what the caller does with theirs afterwards changes nothing here.
+		ShardedQuicServerConfig config = new ShardedQuicServerConfig(given);
 		if (config.certificateChainPem == null || config.privateKeyPem == null)
 			throw new IllegalArgumentException("A server needs a certificate and its private key");
 		if (config.maxPacketSize < 1200 || config.maxPacketSize > 65527)
 			throw new IllegalArgumentException("maxPacketSize must be from 1200 to 65527: " + config.maxPacketSize);
 		if (config.receiveBatchSize < 1 || config.receiveBatchSize > 1024)
 			throw new IllegalArgumentException("receiveBatchSize must be from 1 to 1024: " + config.receiveBatchSize);
+		if (config.datagramPoolSize < 1 || config.datagramPoolSize > 1 << 20)
+			throw new IllegalArgumentException("datagramPoolSize must be from 1 to 1048576: " + config.datagramPoolSize);
+		if (config.shardQueueSize < 1 || config.shardQueueSize > 1 << 20)
+			throw new IllegalArgumentException("shardQueueSize must be from 1 to 1048576: " + config.shardQueueSize);
 
 		this.connectionIds = connectionIds;
-		this.config = new QuicServerConfig(config);
+		this.config = config;
 
 		// The socket, the shards and the threads are all made by start().
 		activeCount = shardCount;
@@ -177,6 +183,8 @@ public final class ShardedQuicServer implements Disposable {
 		// The shards given datagrams from the batch in hand, which are woken when it is done. No more than its size.
 		Shard[] toWake = new Shard[config.receiveBatchSize];
 		int toWakeCount = 0;
+		// A datagram's holder that was filled and then turned away by its shard, kept for the next.
+		Datagram unused = null;
 		UdpTransport bound = socket;
 
 		try {
@@ -193,11 +201,20 @@ public final class ShardedQuicServer implements Disposable {
 							Shard shard = route(packet);
 							if (shard == null) continue;
 
-							byte[] data = new byte[packet.remaining()];
-							packet.get(data);
-							
-							// When the shard cannot keep up the datagram is lost, which QUIC recovers from.
-							if (shard.incoming.offer(new Datagram(batch.addresses[i], data)) && !shard.wakePending) {
+							// One the shard has finished with, if it has any, or else one that could not be handed over.
+							Datagram datagram = shard.spare.poll();
+							if (datagram == null) {
+								datagram = unused != null ? unused : new Datagram(maxPacketSize);
+								unused = null;
+							}
+							datagram.from = batch.addresses[i];
+							datagram.length = packet.remaining();
+							packet.get(datagram.data, 0, datagram.length);
+
+							if (!shard.incoming.offer(datagram)) {
+								// When the shard cannot keep up the datagram is lost, which QUIC recovers from.
+								unused = datagram;
+							} else if (!shard.wakePending) {
 								shard.wakePending = true;
 								toWake[toWakeCount++] = shard;
 							}
@@ -376,13 +393,54 @@ public final class ShardedQuicServer implements Disposable {
 		if (interrupted) Thread.currentThread().interrupt();
 	}
 
+	/** A datagram on its way from the socket's thread to a shard's. Used again and again, to save making one each time. */
 	private static final class Datagram {
-		final SocketAddress from;
+		SocketAddress from;
+		/** As long as any datagram may be. */
 		final byte[] data;
+		int length;
 
-		Datagram (SocketAddress from, byte[] data) {
-			this.from = from;
-			this.data = data;
+		Datagram (int maxLength) {
+			data = new byte[maxLength];
+		}
+	}
+
+	/**
+	 * A queue that one thread adds to and one other takes from, without locks and without making anything. It holds a
+	 * fixed number of items, and turns away what does not fit.
+	 */
+	private static final class Ring<T> {
+		private final Object[] items;
+		private final int mask;
+		/** Where the next item is taken from and where the next is put. Each is written by one thread only. */
+		private volatile long head, tail;
+
+		/** @param capacity at least 1; rounded up to a power of two */
+		Ring (int capacity) {
+			capacity = capacity <= 1 ? 1 : Integer.highestOneBit(capacity - 1) << 1;
+			items = new Object[capacity];
+			mask = capacity - 1;
+		}
+
+		/** On the adding thread. */
+		boolean offer (T item) {
+			long at = tail;
+			if (at - head == items.length) return false;
+			items[(int)at & mask] = item;
+			// Written after the item, so that the other thread never finds a place that is still empty.
+			tail = at + 1;
+			return true;
+		}
+
+		/** On the taking thread. */
+		@SuppressWarnings("unchecked")
+		T poll () {
+			long at = head;
+			if (at == tail) return null;
+			T item = (T)items[(int)at & mask];
+			items[(int)at & mask] = null;
+			head = at + 1;
+			return item;
 		}
 	}
 
@@ -391,7 +449,9 @@ public final class ShardedQuicServer implements Disposable {
 		final int index;
 		final QuicEngine engine;
 		final EventLoopQuicServer server;
-		final ArrayBlockingQueue<Datagram> incoming = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
+		final ArrayBlockingQueue<Datagram> incoming = new ArrayBlockingQueue<>(config.shardQueueSize);
+		/** Holders the shard has emptied, for the socket's thread to fill again. */
+		final Ring<Datagram> spare = new Ring<>(Math.min(config.datagramPoolSize, config.shardQueueSize));
 		/** Whether the socket's thread has yet to wake this shard for what it has queued. Only that thread's. */
 		boolean wakePending;
 
@@ -440,8 +500,12 @@ public final class ShardedQuicServer implements Disposable {
 		public SocketAddress receive (ByteBuffer packet) {
 			Datagram datagram = incoming.poll();
 			if (datagram == null) return null;
-			packet.put(datagram.data);
-			return datagram.from;
+			packet.put(datagram.data, 0, datagram.length);
+			SocketAddress from = datagram.from;
+			datagram.from = null;
+			// Back to the socket's thread to be filled again. Beyond what is kept, it is left to be collected.
+			spare.offer(datagram);
+			return from;
 		}
 
 		/** A shard's datagrams come from the socket's thread, which {@linkplain #wakeup() says} when one has. */
