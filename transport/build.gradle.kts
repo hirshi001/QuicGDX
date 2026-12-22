@@ -1,4 +1,78 @@
+import com.badlogic.gdx.jnigen.commons.Architecture
+import com.badlogic.gdx.jnigen.commons.Os
+import com.badlogic.gdx.jnigen.gradle.JnigenExtension.ARM
+import com.badlogic.gdx.jnigen.gradle.JnigenExtension.x64
+import com.badlogic.gdx.jnigen.gradle.JnigenExtension.x86
+
+plugins {
+    alias(libs.plugins.jnigen)
+}
+
+// A small native library of this module's own, for receiving several datagrams with one system call. It holds no
+// third-party code. Without it, as on a platform it is not built for, the transport receives through Java alone.
+val nativeLibName = "quicgdx-transport"
+
+// The oldest macOS each architecture's library runs on, as for the ngtcp2 module's.
+val macMinVersion = mapOf(Architecture.ARM to "11.0", Architecture.x86 to "10.13")
+
 dependencies {
     // Only for small utilities such as Disposable.
     api(libs.gdx)
+    // Finds the native library in its jar and loads it.
+    implementation(libs.jnigen.loader)
+
+    // The natives jar that jnigenPackageAllDesktop produces.
+    testRuntimeOnly(files("build/jnigen/libs/$nativeLibName-natives-desktop.jar"))
+}
+
+jnigen {
+    sharedLibName = nativeLibName
+
+    all {
+        headerDirs += arrayOf("src/main/native")
+        cppFlags += arrayOf("-fvisibility=hidden", "-std=c++17")
+        // The hand-written native code, next to what jnigen generates from the Java sources.
+        cppIncludes = arrayOf("src/main/native/*.cpp")
+
+        if (os == Os.MacOsX) {
+            val minVersion = "-mmacosx-version-min=${macMinVersion.getValue(architecture)}"
+            fun Array<String>.withMinVersion() =
+                map { if (it.startsWith("-mmacosx-version-min=")) minVersion else it }.toTypedArray()
+            cFlags = cFlags.withMinVersion()
+            cppFlags = cppFlags.withMinVersion()
+            linkerFlags = linkerFlags.withMinVersion()
+        }
+    }
+
+    addMac(x64, ARM)
+    addMac(x64, x86)
+    addLinux(x64, x86)
+    addLinux(x64, ARM)
+    addWindows(x64, x86)
+}
+
+tasks.test {
+    // Tests run against natives built for the machine running the build.
+    dependsOn("jnigenBuildHost", "jnigenPackageAllDesktop")
+    // Newer JDKs warn when a library is loaded without this. The JNI checker catches misuse of the native interface.
+    jvmArgs("--enable-native-access=ALL-UNNAMED", "-Xcheck:jni")
+}
+
+// jnigen writes the natives jars itself, without a way to add files, so the licence is added once it has.
+val noticeFiles = rootProject.files("LICENSE", "NOTICE")
+val nativesJars = layout.buildDirectory.dir("jnigen/libs")
+val noticesStaging = layout.buildDirectory.dir("jnigen/notices")
+tasks.matching { it.name.startsWith("jnigenPackage") }.configureEach {
+    inputs.files(noticeFiles)
+    doLast {
+        val staging = noticesStaging.get().asFile
+        project.delete(staging)
+        project.copy {
+            from(noticeFiles)
+            into(staging.resolve("META-INF"))
+        }
+        nativesJars.get().asFile.listFiles { file -> file.name.endsWith(".jar") }?.forEach { jar ->
+            ant.invokeMethod("zip", mapOf("destfile" to jar, "basedir" to staging, "update" to true))
+        }
+    }
 }

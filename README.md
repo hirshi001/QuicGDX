@@ -224,6 +224,7 @@ this project's C++ code (`ngtcp2/src/main/native`) into one library using
 ```sh
 ./gradlew :ngtcp2:jnigenBuildHost          # build for this machine
 ./gradlew :ngtcp2:jnigenPackageAllDesktop  # package into the natives jar
+./gradlew :transport:jnigenBuildHost :transport:jnigenPackageAllDesktop  # the transport's small socket library
 ```
 
 Needs a C/C++ compiler, `perl` and `make`.
