@@ -37,7 +37,6 @@ import com.hirshi001.quicgdx.engine.EngineCloseReason;
 import com.hirshi001.quicgdx.engine.NativeQuicEngine;
 import com.hirshi001.quicgdx.engine.QuicEngineConfig;
 import com.hirshi001.quicgdx.engine.SelfSignedCertificate;
-import com.hirshi001.quicgdx.transport.ReceiveMode;
 import com.hirshi001.quicgdx.transport.UdpTransport;
 import com.hirshi001.quicgdx.webtransport.WebTransportSession;
 import com.hirshi001.quicgdx.webtransport.WebTransportSessionListener;
@@ -187,7 +186,7 @@ class NativeQuicServerTest {
 
 	private WebTransportSession connectBrowser (WebTransportSessionListener listener) {
 		browserEngine = new NativeQuicEngine(new QuicEngineConfig());
-		browserTransport = new UdpTransport(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), ReceiveMode.SINGLE);
+		browserTransport = new UdpTransport(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
 		return WebTransportTestClient.connect(browserEngine, new InetSocketAddress(InetAddress.getLoopbackAddress(), server.port()),
 			certificate.sha256(), "/game", listener);
 	}

@@ -51,9 +51,9 @@ public final class NativeConnection {
 	 */
 	public static native long newClient (long context, long tls, ConnectionCallbacks callbacks, String host, String alpn,
 		long idleTimeoutNanos, long handshakeTimeoutNanos, long maxData, long maxStreamData, long maxStreamsBidi,
-		long maxStreamsUni, long now); /*
+		long maxStreamsUni, long maxPacketSize, long now); /*
 		QgConfig config = {(uint64_t)idleTimeoutNanos, (uint64_t)handshakeTimeoutNanos, (uint64_t)maxData,
-			(uint64_t)maxStreamData, (uint64_t)maxStreamsBidi, (uint64_t)maxStreamsUni};
+			(uint64_t)maxStreamData, (uint64_t)maxStreamsBidi, (uint64_t)maxStreamsUni, (uint64_t)maxPacketSize};
 		int error = 0;
 		QgConn* conn = qg_conn_client_new(env, (QgContext*)context, (QgTls*)tls, callbacks, host, alpn, config,
 			(uint64_t)now, &error);
@@ -69,9 +69,9 @@ public final class NativeConnection {
 	 */
 	public static native long newServer (long context, long tls, ConnectionCallbacks callbacks, ByteBuffer packet, int offset,
 		int length, long idleTimeoutNanos, long handshakeTimeoutNanos, long maxData, long maxStreamData,
-		long maxStreamsBidi, long maxStreamsUni, long now); /*
+		long maxStreamsBidi, long maxStreamsUni, long maxPacketSize, long now); /*
 		QgConfig config = {(uint64_t)idleTimeoutNanos, (uint64_t)handshakeTimeoutNanos, (uint64_t)maxData,
-			(uint64_t)maxStreamData, (uint64_t)maxStreamsBidi, (uint64_t)maxStreamsUni};
+			(uint64_t)maxStreamData, (uint64_t)maxStreamsBidi, (uint64_t)maxStreamsUni, (uint64_t)maxPacketSize};
 		int error = 0;
 		QgConn* conn = qg_conn_server_new(env, (QgContext*)context, (QgTls*)tls, callbacks,
 			(const uint8_t*)packet + offset, (size_t)length, config, (uint64_t)now, &error);
@@ -173,6 +173,16 @@ public final class NativeConnection {
 		char name[256];
 		if (!qg_conn_alpn((QgConn*)conn, name)) return NULL;
 		return env->NewStringUTF(name);
+	*/
+
+	/**
+	 * Client only: starts using another of the Connection IDs the server has issued, and retires the one in use. A
+	 * client may do this at any time, whatever the server has said about migration. Here so that servers can be tested
+	 * against clients that do.
+	 * @return 0, a negative error code if the server has issued no spare ID yet, or if the handshake is not yet confirmed
+	 */
+	public static native int rotateConnectionId (long conn, long now); /*
+		return qg_conn_rotate_dcid((QgConn*)conn, (uint64_t)now);
 	*/
 
 	/**

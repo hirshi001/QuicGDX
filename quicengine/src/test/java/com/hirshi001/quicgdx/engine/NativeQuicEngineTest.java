@@ -99,6 +99,127 @@ class NativeQuicEngineTest {
 		return data;
 	}
 
+	// --- Packet size ---
+
+	private int longestSent (TestNetwork.Endpoint endpoint) {
+		int longest = 0;
+		for (byte[] packet : endpoint.sent)
+			longest = Math.max(longest, packet.length);
+		return longest;
+	}
+
+	@Test
+	void aPeerSendsNoPacketLongerThanItIsToldItMay () {
+		// Left alone, packets grow past the 1200 bytes every path must carry once the path is found to take more.
+		EngineConnection connection = startConnected();
+		EngineStream stream = connection.openStream(false, null);
+		byte[] payload = randomBytes(400_000);
+		stream.write(payload, 0, payload.length);
+		stream.finish();
+		assertTrue(network.runUntil( () -> !serverSide.streams.isEmpty() && serverSide.streams.get(0).finished, 60));
+		assertTrue(longestSent(client) > 1200, "the longest was " + longestSent(client));
+		assertTrue(longestSent(client) <= 1500);
+	}
+
+	@Test
+	void aSmallerLimitOnPacketSizeIsKeptTo () {
+		serverConfig.maxPacketSize = 1200;
+		EngineConnection connection = startConnected();
+		EngineStream stream = connection.openStream(false, null);
+		byte[] payload = randomBytes(400_000);
+		stream.write(payload, 0, payload.length);
+		stream.finish();
+		assertTrue(network.runUntil( () -> !serverSide.streams.isEmpty() && serverSide.streams.get(0).finished, 60));
+		assertArrayEquals(payload, serverSide.streams.get(0).data.toByteArray());
+		assertEquals(1200, longestSent(client));
+
+		// What is longer than the limit is dropped unread, and does no harm.
+		byte[] tooLong = new byte[1201];
+		System.arraycopy(client.sent.get(client.sent.size() - 1), 0, tooLong, 0, 20);
+		int sentBefore = server.sent.size();
+		server.engine.receive(client.address, ByteBuffer.wrap(tooLong), network.now);
+		network.settle();
+		assertNull(serverSide.closed);
+		assertEquals(1, ((NativeQuicEngine)server.engine).connectionCount());
+
+		QuicEngineConfig tooSmall = new QuicEngineConfig(), tooBig = new QuicEngineConfig();
+		tooSmall.maxPacketSize = 1199;
+		tooBig.maxPacketSize = 65528;
+		assertThrows(IllegalArgumentException.class, () -> new NativeQuicEngine(tooSmall));
+		assertThrows(IllegalArgumentException.class, () -> new NativeQuicEngine(tooBig));
+	}
+
+	// --- Connection IDs ---
+
+	/** Where a packet with a short header says it is going. */
+	private static String destinationOf (byte[] packet) {
+		return java.util.Arrays.toString(java.util.Arrays.copyOfRange(packet, 1, 17));
+	}
+
+	private String lastDestination () {
+		for (int i = client.sent.size() - 1; i >= 0; i--)
+			if ((client.sent.get(i)[0] & 0x80) == 0) return destinationOf(client.sent.get(i));
+		throw new AssertionError("the client sent no packet with a short header");
+	}
+
+	@Test
+	void aClientCanSwitchConnectionIdsAsOftenAsItLikes () {
+		EngineConnection connection = startConnected();
+		NativeQuicEngine clientEngine = (NativeQuicEngine)client.engine, serverEngine = (NativeQuicEngine)server.engine;
+		NativeEngineConnection clientConnection = (NativeEngineConnection)connection;
+		NativeEngineConnection serverConnection = (NativeEngineConnection)serverSide.connection;
+		serverSide.echoStreams = true;
+		network.settle();
+		int routesAtRest = serverEngine.routeCount();
+
+		java.util.Set<String> used = new java.util.HashSet<>();
+		used.add(lastDestination());
+		byte[] retired = null;
+		int switched = 0;
+		for (int round = 0; round < 40; round++) {
+			String before = lastDestination();
+			// As hard as it can: the server hands out one spare at a time, so most of these find none to switch to.
+			boolean done = false;
+			for (int attempt = 0; attempt < 5; attempt++)
+				done |= clientEngine.rotateConnectionId(clientConnection);
+			byte[] payload = randomBytes(20_000 + round);
+			Recorder.StreamRecord reply = new Recorder.StreamRecord();
+			EngineStream stream = connection.openStream(true, reply);
+			stream.write(payload, 0, payload.length);
+			stream.finish();
+			assertTrue(network.runUntil( () -> reply.finished, 30), "nothing came back after switch " + round);
+			assertArrayEquals(payload, reply.data.toByteArray());
+			network.settle();
+			if (done) {
+				switched++;
+				org.junit.jupiter.api.Assertions.assertNotEquals(before, lastDestination(), "the client went on using the same Connection ID");
+				assertTrue(used.add(lastDestination()), "a Connection ID was used twice");
+				if (retired == null) {
+					for (byte[] packet : client.sent)
+						if ((packet[0] & 0x80) == 0 && destinationOf(packet).equals(before)) retired = packet;
+				}
+			}
+			// The server forgets each ID given up and issues one in its place, so nothing piles up.
+			assertEquals(routesAtRest, serverEngine.routeCount());
+			assertEquals(routesAtRest, serverConnection.connectionIds.size());
+		}
+		assertTrue(switched >= 20, "switched only " + switched + " times");
+		assertEquals(1, accepted);
+		assertEquals(1, serverEngine.connectionCount());
+		assertNull(clientSide.closed);
+		assertNull(serverSide.closed);
+
+		// A packet for an ID that was given up leads nowhere, and starts nothing.
+		assertNotNull(retired);
+		int sentBefore = server.sent.size();
+		serverEngine.receive(client.address, ByteBuffer.wrap(retired), network.now);
+		network.settle();
+		assertEquals(1, serverEngine.connectionCount());
+		assertEquals(routesAtRest, serverEngine.routeCount());
+		assertTrue(server.sent.size() - sentBefore <= 1, "the server answered a packet for no connection more than once");
+		assertNull(serverSide.closed);
+	}
+
 	// --- Connecting ---
 
 	@Test

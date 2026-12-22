@@ -377,6 +377,7 @@ void fill_settings(ngtcp2_settings *settings, ngtcp2_transport_params *params, c
     params->initial_max_streams_uni = config.max_streams_uni;
     params->max_idle_timeout = config.idle_timeout_ns;
     params->max_datagram_frame_size = 65535;
+    if (config.max_udp_payload_size != 0) params->max_udp_payload_size = config.max_udp_payload_size;
     // Each connection is tied to the one peer address it started with.
     params->disable_active_migration = 1;
 }
@@ -911,6 +912,25 @@ bool qg_conn_alpn(QgConn *c, char *out) {
     }
     out[len] = 0;
     return true;
+}
+
+// Switches a client to another of the Connection IDs its server has issued, retiring the one in use. ngtcp2 does this
+// only as part of moving to a new local address, and only if the server allows that, so the connection is given a local
+// address that differs in name alone, and the server's wish is set aside while it is done. A client is free to change
+// IDs like this, and one that means harm can do it whatever the server says: this exists so that servers can be tested
+// against it.
+int qg_conn_rotate_dcid(QgConn *c, uint64_t ts) {
+    if (ngtcp2_conn_is_server(c->conn)) return NGTCP2_ERR_INVALID_STATE;
+    ngtcp2_transport_params *remote = (ngtcp2_transport_params *)ngtcp2_conn_get_remote_transport_params(c->conn);
+    if (remote == nullptr) return NGTCP2_ERR_INVALID_STATE;
+    uint8_t disabled = remote->disable_active_migration;
+    remote->disable_active_migration = 0;
+    uint16_t port = c->local_addr.sin_port;
+    c->local_addr.sin_port = (uint16_t)(port + 1);
+    int rv = ngtcp2_conn_initiate_immediate_migration(c->conn, &c->path, ts);
+    remote->disable_active_migration = disabled;
+    if (rv != 0) c->local_addr.sin_port = port;
+    return rv;
 }
 
 jlong qg_conn_open_stream(QgConn *c, bool bidirectional) {

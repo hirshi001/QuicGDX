@@ -26,7 +26,33 @@ public class QuicServerConfig {
 	/** How long a connection may go without hearing from its client before it is closed. */
 	public long idleTimeoutMillis = 30_000;
 
+	/**
+	 * The largest packet, in bytes of UDP payload, that clients are told they may send. Anything longer that arrives is
+	 * dropped unread. From 1200 to 65527.
+	 */
+	public int maxPacketSize = 1500;
+
+	/**
+	 * For a {@link ShardedQuicServer}: how many datagrams its socket's thread takes at a time before waking the shards
+	 * they are for. More means fewer wake-ups under load; a datagram waits no longer than it takes to read the rest of
+	 * its batch. From 1 to 1024.
+	 */
+	public int receiveBatchSize = 32;
+
 	public QuicServerConfig () {
+	}
+
+	/** A copy, which later changes to {@code other} leave alone. */
+	public QuicServerConfig (QuicServerConfig other) {
+		port = other.port;
+		bindAddress = other.bindAddress;
+		certificateChainPem = other.certificateChainPem;
+		privateKeyPem = other.privateKeyPem;
+		applicationProtocol = other.applicationProtocol;
+		webTransport = other.webTransport;
+		idleTimeoutMillis = other.idleTimeoutMillis;
+		maxPacketSize = other.maxPacketSize;
+		receiveBatchSize = other.receiveBatchSize;
 	}
 
 	public QuicServerConfig (int port, String certificateChainPem, String privateKeyPem) {

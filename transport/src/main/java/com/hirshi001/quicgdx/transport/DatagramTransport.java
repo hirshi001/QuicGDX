@@ -9,17 +9,9 @@ import com.badlogic.gdx.utils.Disposable;
  * Sends and receives datagrams, like a UDP socket that never blocks. An implementation might be a real UDP socket, a link to
  * another transport in the same process, or anything else that can carry packets.
  * <p>
- * Datagrams can be sent one at a time or as a {@link DatagramBatch}. There are three ways to receive them, described by
- * {@link ReceiveMode}:
- * <ul>
- * <li><b>One at a time:</b> the caller polls {@link #receive(ByteBuffer)}.</li>
- * <li><b>Batched:</b> the caller polls {@link #receive(DatagramBatch)}, which by default simply repeats the single call. A
- * transport overrides it when it can do better, such as one system call for the whole batch.</li>
- * <li><b>Listener:</b> the transport is created with a {@link DatagramListener} and passes it each datagram as it arrives.
- * This has no method here, because the listener is supplied when the transport is made.</li>
- * </ul>
- * A transport may restrict itself to one of these, in which case the other receive methods throw
- * {@link IllegalStateException}.
+ * Datagrams can be sent one at a time or as a {@link DatagramBatch}, and received the same two ways, without blocking:
+ * {@link #receive(ByteBuffer)} takes one, and {@link #receive(DatagramBatch)} several, which by default simply repeats the
+ * single call. A transport overrides it when it can do better, such as one system call for the whole batch.
  * <p>
  * It is unreliable by contract: a datagram may be lost, duplicated or reordered, and QUIC copes. A transport knows nothing
  * about QUIC or about what uses it. Its methods are called from one thread at a time.
@@ -76,5 +68,25 @@ public interface DatagramTransport extends Disposable {
 		}
 		batch.count = count;
 		return count;
+	}
+
+	/**
+	 * Sleeps until a datagram may be there to {@linkplain #receive(ByteBuffer) receive}, until {@link #wakeup()} is
+	 * called, or until the time is up, whichever is first. It may also return sooner for no reason, so the caller looks
+	 * for itself what there is to do. Called on the thread that receives.
+	 * <p>
+	 * A transport that cannot tell when a datagram arrives need not implement this: what it gets instead waits a
+	 * millisecond at most, which makes the caller poll.
+	 * @param timeoutNanos the longest to wait; nothing is waited for if it is not above zero
+	 */
+	default void await (long timeoutNanos) {
+		if (timeoutNanos > 0) java.util.concurrent.locks.LockSupport.parkNanos(this, Math.min(timeoutNanos, 1000000L));
+	}
+
+	/**
+	 * Ends an {@link #await} that is under way, or else the next one as soon as it begins. From any thread, and the only
+	 * method of a transport that may be called from one other than its own.
+	 */
+	default void wakeup () {
 	}
 }

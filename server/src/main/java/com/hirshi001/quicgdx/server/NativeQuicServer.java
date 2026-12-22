@@ -13,7 +13,6 @@ import com.hirshi001.quicgdx.engine.NativeQuicEngine;
 import com.hirshi001.quicgdx.engine.QuicEngine;
 import com.hirshi001.quicgdx.engine.QuicEngineConfig;
 import com.hirshi001.quicgdx.transport.DatagramTransport;
-import com.hirshi001.quicgdx.transport.ReceiveMode;
 import com.hirshi001.quicgdx.transport.UdpTransport;
 import com.hirshi001.quicgdx.webtransport.WebTransportHandler;
 
@@ -23,11 +22,11 @@ import com.hirshi001.quicgdx.webtransport.WebTransportHandler;
  * <p>
  * Make one with {@link #create(QuicServerConfig)}, then {@link #start()} it. After that nothing happens except inside
  * {@link #update()}, and no threads are used, so the acceptor and listeners are always called
- * on the thread that calls it.
+ * on the thread that calls it. For a server that runs itself, see {@link EventLoopQuicServer}.
  */
 public final class NativeQuicServer implements QuicServer {
 	private final QuicEngine engine;
-	private final DatagramTransport transport;
+	final DatagramTransport transport;
 	/** Whether the engine and transport were made for this server, and so are disposed with it. */
 	private final boolean ownsParts;
 	private final boolean webTransport;
@@ -54,21 +53,27 @@ public final class NativeQuicServer implements QuicServer {
 		if (config.certificateChainPem == null || config.privateKeyPem == null)
 			throw new IllegalArgumentException("A server needs a certificate and its private key");
 
-		QuicEngineConfig engineConfig = new QuicEngineConfig();
-		engineConfig.certificateChainPem = config.certificateChainPem;
-		engineConfig.privateKeyPem = config.privateKeyPem;
-		engineConfig.idleTimeoutMillis = config.idleTimeoutMillis;
-		engineConfig.applicationProtocols = config.webTransport
-			? new String[] {config.applicationProtocol, WebTransportHandler.PROTOCOL} : new String[] {config.applicationProtocol};
-		QuicEngine engine = new NativeQuicEngine(engineConfig);
+		QuicEngine engine = new NativeQuicEngine(engineConfig(config));
 		try {
 			DatagramTransport transport = new UdpTransport(config.bindAddress == null ? new InetSocketAddress(config.port)
-				: new InetSocketAddress(config.bindAddress, config.port), ReceiveMode.SINGLE);
+				: new InetSocketAddress(config.bindAddress, config.port));
 			return new NativeQuicServer(engine, transport, true, config.webTransport);
 		} catch (RuntimeException ex) {
 			engine.dispose();
 			throw ex;
 		}
+	}
+
+	/** The engine's settings for a server with these. */
+	static QuicEngineConfig engineConfig (QuicServerConfig config) {
+		QuicEngineConfig engineConfig = new QuicEngineConfig();
+		engineConfig.certificateChainPem = config.certificateChainPem;
+		engineConfig.privateKeyPem = config.privateKeyPem;
+		engineConfig.idleTimeoutMillis = config.idleTimeoutMillis;
+		engineConfig.maxPacketSize = config.maxPacketSize;
+		engineConfig.applicationProtocols = config.webTransport
+			? new String[] {config.applicationProtocol, WebTransportHandler.PROTOCOL} : new String[] {config.applicationProtocol};
+		return engineConfig;
 	}
 
 	/**

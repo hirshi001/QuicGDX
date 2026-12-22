@@ -14,7 +14,6 @@ import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-import com.hirshi001.quicgdx.transport.ReceiveMode;
 import com.hirshi001.quicgdx.transport.UdpTransport;
 
 /** The whole stack for real: two engines, two UDP sockets on the loopback interface, and the system clock. */
@@ -46,8 +45,8 @@ class NativeQuicEngineUdpTest {
 
 		NativeQuicEngine serverEngine = new NativeQuicEngine(serverConfig);
 		NativeQuicEngine clientEngine = new NativeQuicEngine(clientConfig);
-		UdpTransport serverTransport = new UdpTransport(ANY_LOOPBACK_PORT, ReceiveMode.SINGLE);
-		UdpTransport clientTransport = new UdpTransport(ANY_LOOPBACK_PORT, ReceiveMode.SINGLE);
+		UdpTransport serverTransport = new UdpTransport(ANY_LOOPBACK_PORT);
+		UdpTransport clientTransport = new UdpTransport(ANY_LOOPBACK_PORT);
 		try {
 			Recorder serverSide = new Recorder();
 			serverSide.echoStreams = true;

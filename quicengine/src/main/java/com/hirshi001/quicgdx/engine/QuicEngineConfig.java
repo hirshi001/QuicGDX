@@ -37,4 +37,9 @@ public class QuicEngineConfig {
 	public long maxConnectionData = 4 << 20;
 	/** How many streams of each kind, bidirectional and one-way, the peer may have open at once. */
 	public long maxStreams = 100;
+	/**
+	 * The largest packet, in bytes of UDP payload, that peers are told they may send. Anything longer that arrives is
+	 * dropped unread. From 1200, the least QUIC allows, to 65527. Packets on the internet do not get past about 1500.
+	 */
+	public int maxPacketSize = 1500;
 }

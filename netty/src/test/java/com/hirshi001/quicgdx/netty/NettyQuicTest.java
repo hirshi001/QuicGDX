@@ -36,7 +36,6 @@ import com.hirshi001.quicgdx.engine.NativeQuicEngine;
 import com.hirshi001.quicgdx.engine.QuicEngineConfig;
 import com.hirshi001.quicgdx.engine.SelfSignedCertificate;
 import com.hirshi001.quicgdx.server.QuicServerConfig;
-import com.hirshi001.quicgdx.transport.ReceiveMode;
 import com.hirshi001.quicgdx.transport.UdpTransport;
 
 /** Servers and clients on Netty event loops, over real UDP sockets on this machine. */
@@ -185,7 +184,7 @@ class NettyQuicTest {
 	private void startPolledClient () {
 		polledEngine = new NativeQuicEngine(new QuicEngineConfig());
 		// On the loopback address, or it may be given the very port the server has. See the server module's LoopbackClient.
-		polledTransport = new UdpTransport(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), ReceiveMode.SINGLE);
+		polledTransport = new UdpTransport(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
 		polled = new NativeQuicClient(polledEngine, polledTransport);
 	}
 

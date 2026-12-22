@@ -13,7 +13,6 @@ import com.hirshi001.quicgdx.engine.EngineCloseReason;
 import com.hirshi001.quicgdx.engine.NativeQuicEngine;
 import com.hirshi001.quicgdx.engine.QuicEngineConfig;
 import com.hirshi001.quicgdx.engine.SelfSignedCertificate;
-import com.hirshi001.quicgdx.transport.ReceiveMode;
 import com.hirshi001.quicgdx.transport.UdpTransport;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -43,7 +42,7 @@ public final class BrowserTestServer {
 		config.privateKeyPem = certificate.privateKeyPem;
 		config.applicationProtocols = new String[] {WebTransportHandler.PROTOCOL};
 		NativeQuicEngine engine = new NativeQuicEngine(config);
-		UdpTransport transport = new UdpTransport(new InetSocketAddress(loopback, quicPort), ReceiveMode.SINGLE);
+		UdpTransport transport = new UdpTransport(new InetSocketAddress(loopback, quicPort));
 		engine.setAcceptor(new WebTransportHandler(session -> {
 			System.out.println("[server] session opened: path " + session.path() + ", authority " + session.authority()
 				+ ", origin " + session.origin());

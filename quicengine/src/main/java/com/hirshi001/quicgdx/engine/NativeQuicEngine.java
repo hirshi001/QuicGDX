@@ -46,6 +46,7 @@ public final class NativeQuicEngine implements QuicEngine {
 	private static final int MAX_PACKETS_PER_ADVANCE = 512;
 
 	private final long idleTimeoutNanos, handshakeTimeoutNanos, maxConnectionData, maxStreamData, maxStreams;
+	private final int maxPacketSize;
 	private final byte[][] trustedCertificates;
 
 	private long context;
@@ -88,6 +89,9 @@ public final class NativeQuicEngine implements QuicEngine {
 		idleTimeoutNanos = config.idleTimeoutMillis * 1_000_000L;
 		handshakeTimeoutNanos = config.handshakeTimeoutMillis * 1_000_000L;
 		maxConnectionData = config.maxConnectionData;
+		if (config.maxPacketSize < 1200 || config.maxPacketSize > 65527)
+			throw new IllegalArgumentException("maxPacketSize must be from 1200 to 65527: " + config.maxPacketSize);
+		maxPacketSize = config.maxPacketSize;
 		maxStreamData = config.maxStreamData;
 		maxStreams = config.maxStreams;
 		trustedCertificates = config.trustedCertificates;
@@ -139,6 +143,29 @@ public final class NativeQuicEngine implements QuicEngine {
 	}
 
 	// --- Routing ---
+
+	/** For tests: how many Connection IDs lead to a connection. */
+	int routeCount () {
+		return routes.size();
+	}
+
+	/**
+	 * For tests: has a client's connection switch to another of the server's Connection IDs, as a client may at any time.
+	 * @return whether it did; not if the server has issued no spare ID yet
+	 */
+	boolean rotateConnectionId (NativeEngineConnection connection) {
+		if (connection.handle == 0 || NativeConnection.rotateConnectionId(connection.handle, lastTime) != 0) return false;
+		connection.touch();
+		return true;
+	}
+
+	/** For tests: {@link #rotateConnectionId} for every connection, giving how many did. */
+	int rotateConnectionIds () {
+		int count = 0;
+		for (int i = 0, n = connections.size(); i < n; i++)
+			if (rotateConnectionId(connections.get(i))) count++;
+		return count;
+	}
 
 	void route (ConnectionId connectionId, NativeEngineConnection connection) {
 		routes.put(connectionId, connection);
@@ -205,7 +232,7 @@ public final class NativeQuicEngine implements QuicEngine {
 		long now = toNativeTime(nowNanos);
 		NativeEngineConnection connection = new NativeEngineConnection(this, peer, false, listener);
 		long handle = NativeConnection.newClient(context, clientTls, connection, options.host, options.applicationProtocol,
-			idleTimeoutNanos, handshakeTimeoutNanos, maxConnectionData, maxStreamData, maxStreams, maxStreams, now);
+			idleTimeoutNanos, handshakeTimeoutNanos, maxConnectionData, maxStreamData, maxStreams, maxStreams, maxPacketSize, now);
 		if (handle <= 0 && handle > Integer.MIN_VALUE)
 			throw new IllegalArgumentException("Could not create the connection: " + Ngtcp2.strerror((int)handle));
 		connection.handle = handle;
@@ -270,7 +297,8 @@ public final class NativeQuicEngine implements QuicEngine {
 		checkUsable();
 		long now = toNativeTime(nowNanos);
 		int length = packet.remaining();
-		if (length == 0 || length > RECEIVE_BUFFER_SIZE) return;
+		// Longer than peers were told they may send: not one of theirs.
+		if (length == 0 || length > maxPacketSize) return;
 
 		// Native code reads from direct buffers only.
 		ByteBuffer buffer;
@@ -325,7 +353,7 @@ public final class NativeQuicEngine implements QuicEngine {
 	private NativeEngineConnection accept (SocketAddress from, ByteBuffer buffer, int offset, int length, long now) {
 		NativeEngineConnection connection = new NativeEngineConnection(this, from, true, null);
 		long handle = NativeConnection.newServer(context, serverTls, connection, buffer, offset, length, idleTimeoutNanos,
-			handshakeTimeoutNanos, maxConnectionData, maxStreamData, maxStreams, maxStreams, now);
+			handshakeTimeoutNanos, maxConnectionData, maxStreamData, maxStreams, maxStreams, maxPacketSize, now);
 		if (handle <= 0 && handle > Integer.MIN_VALUE) return null;
 		connection.handle = handle;
 		register(connection);

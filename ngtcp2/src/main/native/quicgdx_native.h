@@ -22,6 +22,8 @@ struct QgConfig {
     uint64_t max_stream_data;
     uint64_t max_streams_bidi;
     uint64_t max_streams_uni;
+    // The largest UDP payload the peer is told it may send, or 0 for the most QUIC allows.
+    uint64_t max_udp_payload_size;
 };
 
 // Looks up the Java callback methods. Returns false, with a Java exception
@@ -98,6 +100,7 @@ bool qg_conn_handshake_completed(QgConn *conn);
 bool qg_conn_alpn(QgConn *conn, char *out);
 
 // Returns the new stream's ID.
+int qg_conn_rotate_dcid(QgConn *conn, uint64_t ts);
 jlong qg_conn_open_stream(QgConn *conn, bool bidirectional);
 int qg_conn_stream_write(QgConn *conn, int64_t stream_id, const uint8_t *data, size_t len);
 int qg_conn_stream_finish(QgConn *conn, int64_t stream_id);

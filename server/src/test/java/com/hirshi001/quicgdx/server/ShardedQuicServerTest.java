@@ -30,10 +30,10 @@ import com.hirshi001.quicgdx.QuicStream;
 import com.hirshi001.quicgdx.StreamListener;
 import com.hirshi001.quicgdx.client.NativeQuicClient;
 import com.hirshi001.quicgdx.Protocol;
+import com.hirshi001.quicgdx.engine.EngineTesting;
 import com.hirshi001.quicgdx.engine.NativeQuicEngine;
 import com.hirshi001.quicgdx.engine.QuicEngineConfig;
 import com.hirshi001.quicgdx.engine.SelfSignedCertificate;
-import com.hirshi001.quicgdx.transport.ReceiveMode;
 import com.hirshi001.quicgdx.transport.UdpTransport;
 import com.hirshi001.quicgdx.webtransport.WebTransportSession;
 import com.hirshi001.quicgdx.webtransport.WebTransportSessionListener;
@@ -47,6 +47,7 @@ class ShardedQuicServerTest {
 	private static SelfSignedCertificate certificate;
 
 	private ShardedQuicServer server;
+	private int receiveBatchSize = 32;
 	private final List<NativeQuicClient> clients = new ArrayList<>();
 	private final List<LoopbackClient> clientParts = new ArrayList<>();
 
@@ -116,6 +117,7 @@ class ShardedQuicServerTest {
 	private void start () {
 		QuicServerConfig config = new QuicServerConfig(0, certificate.certificatePem, certificate.privateKeyPem);
 		config.bindAddress = "127.0.0.1";
+		config.receiveBatchSize = receiveBatchSize;
 		start(config, SHARDS, new DefaultConnectionIdHandler());
 	}
 
@@ -234,6 +236,54 @@ class ShardedQuicServerTest {
 	}
 
 	@Test
+	void clientsThatKeepSwitchingConnectionIdsStayOnTheirShards () {
+		start();
+		connectClients();
+		Random random = new Random(5);
+		int switched = 0;
+		for (int round = 0; round < 12; round++) {
+			// Every client moves to another of the IDs its shard issued, and must still be found by it.
+			for (LoopbackClient parts : clientParts)
+				switched += EngineTesting.rotateConnectionIds(parts.engine);
+			List<byte[]> payloads = new ArrayList<>();
+			List<ClientSide> replies = new ArrayList<>();
+			for (int i = 0; i < CLIENTS; i++) {
+				byte[] payload = new byte[20_000];
+				random.nextBytes(payload);
+				payloads.add(payload);
+				ClientSide reply = new ClientSide();
+				replies.add(reply);
+				QuicStream stream = connections.get(i).openStream(true, reply.replies());
+				stream.write(payload, 0, payload.length);
+				stream.finish();
+			}
+			await( () -> replies.stream().allMatch(reply -> reply.replyFinished));
+			for (int i = 0; i < CLIENTS; i++)
+				assertArrayEquals(payloads.get(i), replies.get(i).reply.toByteArray());
+		}
+		// Now and then a client has no spare ID to switch to yet; most of the time it has.
+		assertTrue(switched >= CLIENTS * 8, "switched only " + switched + " times");
+
+		assertEquals(CLIENTS, accepted.size(), "a switch was taken for a new connection");
+		assertEquals(CLIENTS, server.connectionCount());
+		assertEquals(0, closed.get());
+		Set<Thread> used = new HashSet<>();
+		for (QuicConnection connection : accepted) {
+			assertEquals(1, threads.get(connection).size(), "a connection was called on more than one thread");
+			used.addAll(threads.get(connection));
+		}
+		assertTrue(used.size() > 1, "every connection was on the same thread");
+		for (ClientSide side : clientSides)
+			assertNull(side.closed);
+	}
+
+	@Test
+	void datagramsCanBeHandedOverOneAtATime () {
+		receiveBatchSize = 1;
+		connectionsAreSpreadOverThreadsAndEachStaysOnItsOwn();
+	}
+
+	@Test
 	void tasksRunOnTheConnectionsThread () {
 		start();
 		connectClients();
@@ -272,7 +322,7 @@ class ShardedQuicServerTest {
 			for (int i = 0; i < 8; i++) {
 				NativeQuicEngine engine = new NativeQuicEngine(new QuicEngineConfig());
 				engines.add(engine);
-				transports.add(new UdpTransport(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), ReceiveMode.SINGLE));
+				transports.add(new UdpTransport(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0)));
 				sessions.add(WebTransportTestClient.connect(engine, new InetSocketAddress(InetAddress.getLoopbackAddress(),
 					server.port()), certificate.sha256(), "/game", new WebTransportSessionListener() {
 						@Override
@@ -332,18 +382,57 @@ class ShardedQuicServerTest {
 	}
 
 	@Test
-	void anUnstartedServerHoldsItsPortAndCanBeDisposed () {
+	void anUnstartedServerTakesUpNothingAndCanBeDisposed () {
 		QuicServerConfig config = new QuicServerConfig(0, certificate.certificatePem, certificate.privateKeyPem);
+		config.bindAddress = "127.0.0.1";
 		ShardedQuicServer unstarted = ShardedQuicServer.create(config, 2);
-		assertTrue(unstarted.port() > 0);
+		// No socket, no shards and no threads until it is started.
+		assertEquals(0, unstarted.port());
 		assertEquals(2, unstarted.shardCount());
-		QuicServerConfig taken = new QuicServerConfig(unstarted.port(), certificate.certificatePem, certificate.privateKeyPem);
-		assertThrows(RuntimeException.class, () -> ShardedQuicServer.create(taken, 2));
+		assertEquals(0, unstarted.liveShardCount());
+		unstarted.setShardCount(3);
+		assertEquals(3, unstarted.shardCount());
+		assertEquals(0, unstarted.liveShardCount());
 		unstarted.dispose();
+		assertThrows(IllegalStateException.class, () -> unstarted.start());
+
+		ShardedQuicServer begun = ShardedQuicServer.create(config, 2);
+		begun.start();
+		int port = begun.port();
+		assertTrue(port > 0);
+		assertEquals(2, begun.liveShardCount());
+		assertTrue(threadNames().contains("QuicGdx-Socket-" + port));
+
+		// The port is found to be taken when a second server starts, which leaves that one as it was.
+		QuicServerConfig taken = new QuicServerConfig(port, certificate.certificatePem, certificate.privateKeyPem);
+		taken.bindAddress = "127.0.0.1";
+		ShardedQuicServer second = ShardedQuicServer.create(taken, 2);
+		assertEquals(port, second.port());
+		assertThrows(RuntimeException.class, () -> second.start());
+		assertEquals(0, second.liveShardCount());
+
+		// The threads are gone once it is disposed, and then the second can have the port.
+		begun.dispose();
+		assertFalse(threadNames().contains("QuicGdx-Socket-" + port));
+		second.start();
+		assertEquals(2, second.liveShardCount());
+		second.dispose();
 
 		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(config, 0));
+		QuicServerConfig badBatch = new QuicServerConfig(config), badPacket = new QuicServerConfig(config);
+		badBatch.receiveBatchSize = 0;
+		badPacket.maxPacketSize = 1000;
+		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(badBatch, 2));
+		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(badPacket, 2));
 		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(config, 257));
 		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(new QuicServerConfig(), 2));
+	}
+
+	private static Set<String> threadNames () {
+		Set<String> names = new HashSet<>();
+		for (Thread thread : Thread.getAllStackTraces().keySet())
+			names.add(thread.getName());
+		return names;
 	}
 
 	/** Connects more clients, and says which threads the server put them on. */

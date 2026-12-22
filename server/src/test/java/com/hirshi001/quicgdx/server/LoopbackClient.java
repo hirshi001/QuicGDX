@@ -7,7 +7,6 @@ import com.badlogic.gdx.utils.Disposable;
 import com.hirshi001.quicgdx.client.NativeQuicClient;
 import com.hirshi001.quicgdx.engine.NativeQuicEngine;
 import com.hirshi001.quicgdx.engine.QuicEngineConfig;
-import com.hirshi001.quicgdx.transport.ReceiveMode;
 import com.hirshi001.quicgdx.transport.UdpTransport;
 
 /**
@@ -21,7 +20,7 @@ import com.hirshi001.quicgdx.transport.UdpTransport;
  */
 final class LoopbackClient implements Disposable {
 	final NativeQuicEngine engine = new NativeQuicEngine(new QuicEngineConfig());
-	final UdpTransport transport = new UdpTransport(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), ReceiveMode.SINGLE);
+	final UdpTransport transport = new UdpTransport(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
 	final NativeQuicClient client = new NativeQuicClient(engine, transport);
 
 	@Override

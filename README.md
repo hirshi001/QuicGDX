@@ -61,6 +61,19 @@ connection.sendDatagram(bytes, 0, bytes.length);
 2. Callback for received data
 3. Callback for stream close
 
+### Without a loop of your own
+
+```java
+EventLoopQuicServer server = EventLoopQuicServer.create(config); // 1
+server.setAcceptor(connection -> myConnectionListener);
+server.start(); // 2
+server.execute(() -> connection.sendDatagram(bytes, 0, bytes.length)); // 3
+```
+
+1. Instead of `NativeQuicServer`
+2. Runs on its own thread, which sleeps until a packet arrives or a timer is due. No `update()` to call
+3. Callbacks run on that thread. From other threads, use connections through `execute`
+
 ## Scheduling streams
 
 By default datagrams are sent first, then streams take turns. A
@@ -147,7 +160,7 @@ config.certificateChainPem = certificate.certificatePem;
 config.privateKeyPem = certificate.privateKeyPem;
 QuicEngine engine = new NativeQuicEngine(config);
 engine.setAcceptor(connection -> myConnectionListener); // 2
-UdpTransport transport = new UdpTransport(new InetSocketAddress(7777), ReceiveMode.SINGLE); // 3
+UdpTransport transport = new UdpTransport(new InetSocketAddress(7777)); // 3
 
 while (true) {
     SocketAddress from;
@@ -163,6 +176,22 @@ while (true) {
 3. Any `DatagramTransport` works
 4. Give the engine each packet that arrives
 5. Let the engine send. Returns when it next needs to run
+
+To sleep instead of polling, put the socket on a selector of your own:
+
+```java
+Selector selector = Selector.open();
+transport.register(selector); // 1
+engine.setWakeListener(selector::wakeup); // 2
+
+long millis = (wakeAt - System.nanoTime()) / 1_000_000;
+if (millis > 0) selector.select(millis); // 3
+selector.selectedKeys().clear();
+```
+
+1. The selector reports when a packet arrives
+2. A write makes `wakeAt` out of date, so it ends the sleep
+3. Returns on a packet, a wakeup, or when `wakeAt` is reached
 
 Not supported yet:
 

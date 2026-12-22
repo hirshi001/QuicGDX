@@ -14,7 +14,6 @@ import com.hirshi001.quicgdx.engine.NativeQuicEngine;
 import com.hirshi001.quicgdx.engine.QuicEngine;
 import com.hirshi001.quicgdx.engine.QuicEngineConfig;
 import com.hirshi001.quicgdx.transport.DatagramTransport;
-import com.hirshi001.quicgdx.transport.ReceiveMode;
 import com.hirshi001.quicgdx.transport.UdpTransport;
 
 /**
@@ -46,7 +45,7 @@ public final class NativeQuicClient implements QuicClient {
 	public NativeQuicClient (QuicEngineConfig config) {
 		engine = new NativeQuicEngine(config);
 		try {
-			transport = new UdpTransport(new InetSocketAddress(0), ReceiveMode.SINGLE);
+			transport = new UdpTransport(new InetSocketAddress(0));
 		} catch (RuntimeException ex) {
 			engine.dispose();
 			throw ex;

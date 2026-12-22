@@ -6,7 +6,6 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.locks.LockSupport;
 
 import com.badlogic.gdx.utils.Disposable;
@@ -16,9 +15,9 @@ import com.hirshi001.quicgdx.QuicConnection;
 import com.hirshi001.quicgdx.engine.NativeQuicEngine;
 import com.hirshi001.quicgdx.engine.QuicEngine;
 import com.hirshi001.quicgdx.engine.QuicEngineConfig;
+import com.hirshi001.quicgdx.transport.DatagramBatch;
 import com.hirshi001.quicgdx.transport.DatagramTransport;
 import com.hirshi001.quicgdx.transport.UdpTransport;
-import com.hirshi001.quicgdx.webtransport.WebTransportHandler;
 
 /**
  * A server that spreads its connections over several threads, to use more than one processor. It is several
@@ -45,15 +44,16 @@ public final class ShardedQuicServer implements Disposable {
 	/** The longest a shard sleeps when it has nothing to do, in case something it was not told of needs doing. */
 	private static final long MAX_SLEEP_NANOS = 10_000_000;
 
-	private final UdpTransport socket;
+	/** Bound when the server is started. Read by the shards' threads and the socket's own. */
+	private volatile UdpTransport socket;
+	/** Made when the server is started. */
+	private Thread socketThread;
 	private final ConnectionIdHandler connectionIds;
 	private final ConcurrentHashMap<QuicConnection, Shard> owners = new ConcurrentHashMap<>();
 
 	// What a shard's engine is made from.
-	private final String certificateChainPem, privateKeyPem;
-	private final String[] applicationProtocols;
-	private final long idleTimeoutMillis;
-	private final boolean webTransport;
+	/** A copy of what the server was made with, which shards added later are made with too. */
+	private final QuicServerConfig config;
 
 	/** Guards changes to which shards there are. Never held while waiting for a thread. */
 	private final Object shardLock = new Object();
@@ -70,12 +70,11 @@ public final class ShardedQuicServer implements Disposable {
 	private boolean disposed;
 
 	/**
-	 * Makes a server of {@code shardCount} shards and binds its UDP socket. Clients get no answer until it is
+	 * Makes a server of {@code shardCount} shards. It takes up nothing, not even its port, until it is
 	 * {@linkplain #start() started}.
 	 * @param shardCount how many threads to spread connections over, from 1 to {@link #MAX_SHARDS}. The number of
 	 *           processors is a reasonable most.
 	 * @throws IllegalArgumentException if the configuration has no certificate or private key
-	 * @throws RuntimeException if the socket cannot be bound, such as when the port is in use
 	 */
 	public static ShardedQuicServer create (QuicServerConfig config, int shardCount) {
 		return new ShardedQuicServer(config, shardCount, new DefaultConnectionIdHandler());
@@ -91,23 +90,16 @@ public final class ShardedQuicServer implements Disposable {
 		checkCount(shardCount);
 		if (config.certificateChainPem == null || config.privateKeyPem == null)
 			throw new IllegalArgumentException("A server needs a certificate and its private key");
+		if (config.maxPacketSize < 1200 || config.maxPacketSize > 65527)
+			throw new IllegalArgumentException("maxPacketSize must be from 1200 to 65527: " + config.maxPacketSize);
+		if (config.receiveBatchSize < 1 || config.receiveBatchSize > 1024)
+			throw new IllegalArgumentException("receiveBatchSize must be from 1 to 1024: " + config.receiveBatchSize);
+
 		this.connectionIds = connectionIds;
-		certificateChainPem = config.certificateChainPem;
-		privateKeyPem = config.privateKeyPem;
-		idleTimeoutMillis = config.idleTimeoutMillis;
-		webTransport = config.webTransport;
-		applicationProtocols = webTransport ? new String[] {config.applicationProtocol, WebTransportHandler.PROTOCOL}
-			: new String[] {config.applicationProtocol};
-		try {
-			setShardCount(shardCount);
-			// Receives on a thread of the socket's own, which hands each datagram to its shard.
-			socket = new UdpTransport(config.bindAddress == null ? new InetSocketAddress(config.port)
-				: new InetSocketAddress(config.bindAddress, config.port), this::route);
-		} catch (RuntimeException ex) {
-			for (Shard shard : shards)
-				shard.engine.dispose();
-			throw ex;
-		}
+		this.config = new QuicServerConfig(config);
+
+		// The socket, the shards and the threads are all made by start().
+		activeCount = shardCount;
 	}
 
 	private static void checkCount (int shardCount) {
@@ -132,6 +124,16 @@ public final class ShardedQuicServer implements Disposable {
 		checkCount(shardCount);
 		synchronized (shardLock) {
 			if (disposed) throw new IllegalStateException("The server was disposed");
+			if (started)
+				makeShards(shardCount);
+			else
+				activeCount = shardCount;
+		}
+	}
+
+	/** Makes and starts the shards that are missing of the first {@code shardCount}, which become the active ones. */
+	private void makeShards (int shardCount) {
+		synchronized (shardLock) {
 			Shard[] current = shards;
 			Shard[] changed = Arrays.copyOf(current, Math.max(current.length, shardCount));
 			for (int i = 0; i < shardCount; i++) {
@@ -140,20 +142,17 @@ public final class ShardedQuicServer implements Disposable {
 					changed[i] = new Shard(i);
 				} catch (RuntimeException ex) {
 					for (int j = current.length; j < i; j++)
-						changed[j].engine.dispose();
+						changed[j].server.dispose();
 					throw ex;
 				}
 			}
-			for (int i = current.length; i < changed.length; i++) {
-				if (!started) break;
-				changed[i].server.start();
-				changed[i].thread.start();
-			}
+			for (int i = current.length; i < changed.length; i++)
+				changed[i].begin();
 			shards = changed;
 			activeCount = shardCount;
 			// Those now retiring may have nothing left to wait for.
 			for (int i = shardCount; i < changed.length; i++)
-				LockSupport.unpark(changed[i].thread);
+				changed[i].wakeup();
 		}
 	}
 
@@ -165,16 +164,72 @@ public final class ShardedQuicServer implements Disposable {
 			if (shard.index < activeCount || shard.index != current.length - 1) return false;
 			shards = Arrays.copyOf(current, current.length - 1);
 			// The one below may have been waiting on this one.
-			if (current.length >= 2) LockSupport.unpark(current[current.length - 2].thread);
+			if (current.length >= 2) current[current.length - 2].wakeup();
 			return true;
 		}
 	}
 
-	/** Called on the socket's thread for each datagram that arrives. */
-	private void route (SocketAddress from, ByteBuffer packet) {
-		if (!started || stopping) return;
+	/** The body of the socket's thread: sleeps until the socket is readable, then empties it into the shards. */
+	private void receiveUntilDisposed () {
+		// One byte more than a packet may be, so that one too long shows itself by filling the buffer.
+		int maxPacketSize = config.maxPacketSize;
+		DatagramBatch batch = new DatagramBatch(config.receiveBatchSize, maxPacketSize + 1);
+		// The shards given datagrams from the batch in hand, which are woken when it is done. No more than its size.
+		Shard[] toWake = new Shard[config.receiveBatchSize];
+		int toWakeCount = 0;
+		UdpTransport bound = socket;
+
+		try {
+			while (true) {
+				bound.await(Long.MAX_VALUE);
+
+				while (bound.receive(batch) > 0) {
+					for (int i = 0; i < batch.count; i++) {
+
+						try {
+							ByteBuffer packet = batch.packets[i];
+							if (packet.remaining() > maxPacketSize) continue;
+
+							Shard shard = route(packet);
+							if (shard == null) continue;
+
+							byte[] data = new byte[packet.remaining()];
+							packet.get(data);
+							
+							// When the shard cannot keep up the datagram is lost, which QUIC recovers from.
+							if (shard.incoming.offer(new Datagram(batch.addresses[i], data)) && !shard.wakePending) {
+								shard.wakePending = true;
+								toWake[toWakeCount++] = shard;
+							}
+						} catch (RuntimeException ex) {
+							// One datagram that could not be handled must not end delivery of the rest.
+							Thread thread = Thread.currentThread();
+							thread.getUncaughtExceptionHandler().uncaughtException(thread, ex);
+						}
+					}
+					for (int i = 0; i < toWakeCount; i++) {
+						toWake[i].wakePending = false;
+						toWake[i].wakeup();
+						toWake[i] = null;
+					}
+					toWakeCount = 0;
+				}
+			}
+		} catch (RuntimeException disposedOrBroken) {
+			// dispose() closes the socket to stop this thread; a socket that fails ends it the same way.
+		}
+	}
+
+	/**
+	 * Says which shard a datagram is for, from its Connection ID alone, or null if it is for none: one cut short, or one
+	 * that came before the server was started or after it began to stop. On the socket's thread. The buffer is left as it was.
+	 */
+	private Shard route (ByteBuffer packet) {
+		if (!started || stopping) return null;
+
 		int start = packet.position(), length = packet.remaining();
-		if (length < 1) return;
+		if (length < 1) return null;
+
 		int offset, idLength;
 		if ((packet.get(start) & 0x80) == 0) {
 			// Short header: the Connection ID follows the first byte. It is one of this server's own.
@@ -182,11 +237,11 @@ public final class ShardedQuicServer implements Disposable {
 			idLength = ConnectionIdHandler.LENGTH;
 		} else {
 			// Long header: a version, then the length of the Connection ID, then the ID.
-			if (length < 6) return;
+			if (length < 6) return null;
 			offset = start + 6;
 			idLength = packet.get(start + 5) & 0xFF;
 		}
-		if (idLength == 0 || length < offset - start + idLength) return;
+		if (idLength == 0 || length < offset - start + idLength) return null;
 
 		Shard[] current = shards;
 		Shard shard = null;
@@ -201,13 +256,10 @@ public final class ShardedQuicServer implements Disposable {
 			for (int i = 0; i < idLength; i++)
 				hash = 31 * hash + packet.get(offset + i);
 			int active = Math.min(activeCount, current.length);
-			if (active == 0) return;
+			if (active == 0) return null;
 			shard = current[(hash & 0x7FFFFFFF) % active];
 		}
-		byte[] data = new byte[length];
-		packet.get(data);
-		// When the shard cannot keep up the datagram is lost, which QUIC recovers from.
-		if (shard.incoming.offer(new Datagram(from, data))) LockSupport.unpark(shard.thread);
+		return shard;
 	}
 
 	/**
@@ -219,18 +271,31 @@ public final class ShardedQuicServer implements Disposable {
 	}
 
 	/**
-	 * Starts the shards' threads, which begin accepting clients.
+	 * Binds the UDP socket, makes the shards and starts their threads and the socket's, which begin accepting clients.
+	 * If any of that fails the server is left as it was, not started.
+	 * @throws RuntimeException if the socket cannot be bound, such as when the port is in use, or a shard cannot be made,
+	 *            such as when the certificate is not a valid one
 	 * @throws IllegalStateException if the server was already started, or was disposed
 	 */
 	public void start () {
 		synchronized (shardLock) {
 			if (disposed) throw new IllegalStateException("The server was disposed");
 			if (started) throw new IllegalStateException("The server was already started");
-			for (Shard shard : shards) {
-				shard.server.start();
-				shard.thread.start();
+			UdpTransport bound = new UdpTransport(config.bindAddress == null ? new InetSocketAddress(config.port)
+				: new InetSocketAddress(config.bindAddress, config.port));
+			socket = bound;
+			try {
+				makeShards(activeCount);
+			} catch (RuntimeException ex) {
+				socket = null;
+				bound.dispose();
+				throw ex;
 			}
 			started = true;
+			// A thread of the socket's own sleeps until datagrams arrive, and hands each to its shard.
+			socketThread = new Thread(this::receiveUntilDisposed, "QuicGdx-Socket-" + socket.localAddress().getPort());
+			socketThread.setDaemon(true);
+			socketThread.start();
 		}
 	}
 
@@ -242,14 +307,16 @@ public final class ShardedQuicServer implements Disposable {
 	public boolean execute (QuicConnection connection, Runnable task) {
 		Shard shard = owners.get(connection);
 		if (shard == null || stopping) return false;
-		shard.tasks.add(task);
-		LockSupport.unpark(shard.thread);
-		return true;
+		return shard.server.execute(task);
 	}
 
-	/** The UDP port the server is listening on. */
+	/**
+	 * The UDP port the server is listening on. Before it is started that is the port it was asked to use, which is 0 if
+	 * it was left to the system to pick one.
+	 */
 	public int port () {
-		return socket.localAddress().getPort();
+		UdpTransport bound = socket;
+		return bound == null ? config.port : bound.localAddress().getPort();
 	}
 
 	/** How many shards take new connections. */
@@ -266,7 +333,7 @@ public final class ShardedQuicServer implements Disposable {
 	public int connectionCount () {
 		int count = 0;
 		for (Shard shard : shards)
-			count += shard.connectionCount;
+			count += shard.server.connectionCount();
 		return count;
 	}
 
@@ -282,7 +349,7 @@ public final class ShardedQuicServer implements Disposable {
 			if (disposed) return;
 			all = shards;
 			for (Shard shard : all) {
-				if (shard.thread == Thread.currentThread())
+				if (shard.server.inLoop())
 					throw new IllegalStateException("The server cannot be disposed from one of its own threads");
 			}
 			disposed = true;
@@ -290,23 +357,22 @@ public final class ShardedQuicServer implements Disposable {
 			wasStarted = started;
 		}
 		boolean interrupted = false;
-		for (Shard shard : all) {
-			if (wasStarted) {
-				LockSupport.unpark(shard.thread);
-				while (true) {
-					try {
-						shard.thread.join();
-						break;
-					} catch (InterruptedException ex) {
-						interrupted = true;
-					}
-				}
-			} else {
-				shard.engine.dispose();
+		// All told to stop before any is waited for, so that they finish together.
+		for (Shard shard : all)
+			shard.server.stopSoon();
+		for (Shard shard : all)
+			shard.server.dispose();
+		owners.clear();
+		UdpTransport bound = socket;
+		if (bound != null) bound.dispose();
+		while (socketThread != null && socketThread != Thread.currentThread()) {
+			try {
+				socketThread.join();
+				break;
+			} catch (InterruptedException ex) {
+				interrupted = true;
 			}
 		}
-		owners.clear();
-		socket.dispose();
 		if (interrupted) Thread.currentThread().interrupt();
 	}
 
@@ -320,30 +386,27 @@ public final class ShardedQuicServer implements Disposable {
 		}
 	}
 
-	/** One of the servers this is made of, with the thread that runs it. Its transport is this object. */
-	private final class Shard implements DatagramTransport, Runnable {
+	/** One of the servers this is made of, which runs on a thread of its own. Its transport is this object. */
+	private final class Shard implements DatagramTransport {
 		final int index;
 		final QuicEngine engine;
-		final NativeQuicServer server;
-		final Thread thread;
+		final EventLoopQuicServer server;
 		final ArrayBlockingQueue<Datagram> incoming = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
-		final ConcurrentLinkedQueue<Runnable> tasks = new ConcurrentLinkedQueue<>();
-		volatile int connectionCount;
+		/** Whether the socket's thread has yet to wake this shard for what it has queued. Only that thread's. */
+		boolean wakePending;
 
 		Shard (int index) {
 			this.index = index;
-			QuicEngineConfig engineConfig = new QuicEngineConfig();
-			engineConfig.certificateChainPem = certificateChainPem;
-			engineConfig.privateKeyPem = privateKeyPem;
-			engineConfig.idleTimeoutMillis = idleTimeoutMillis;
-			engineConfig.applicationProtocols = applicationProtocols;
+			QuicEngineConfig engineConfig = NativeQuicServer.engineConfig(config);
 			// What lets a packet be routed: every Connection ID this shard gives out says which shard it is.
 			engineConfig.connectionIdGenerator = id -> connectionIds.create(index, id);
 			engine = new NativeQuicEngine(engineConfig);
-			server = new NativeQuicServer(engine, this, false, webTransport);
+			// The server owns the engine, and frees it on the shard's thread when it is disposed.
+			NativeQuicServer inner = new NativeQuicServer(engine, this, true, config.webTransport);
+			inner.whenRemoved = owners::remove;
+			server = new EventLoopQuicServer(inner, "QuicGdx-Shard-" + index);
 			server.setAcceptor(this::accept);
-			server.whenRemoved = owners::remove;
-			thread = new Thread(this, "QuicGdx-Shard-" + index);
+			server.afterUpdate = this::afterUpdate;
 		}
 
 		private ConnectionListener accept (QuicConnection connection) {
@@ -360,34 +423,10 @@ public final class ShardedQuicServer implements Disposable {
 			return listener;
 		}
 
-		@Override
-		public void run () {
-			try {
-				while (!stopping) {
-					try {
-						for (Runnable task; (task = tasks.poll()) != null;)
-							task.run();
-						server.update();
-					} catch (RuntimeException ex) {
-						// What a listener or task threw must not end the shard and everyone on it.
-						thread.getUncaughtExceptionHandler().uncaughtException(thread, ex);
-					}
-					connectionCount = server.connectionCount();
-					if (!incoming.isEmpty() || !tasks.isEmpty()) continue;
-					// A retiring shard is done when even connections that never got as far as the acceptor are gone.
-					if (index >= activeCount && engine.connectionCount() == 0 && retire(this)) break;
-					long sleep = Math.min(MAX_SLEEP_NANOS, server.nextUpdateNanos() - System.nanoTime());
-					// A datagram or task that arrives from here on wakes the thread, or keeps it from sleeping at all.
-					if (sleep > 0) LockSupport.parkNanos(this, sleep);
-				}
-			} finally {
-				try {
-					server.dispose();
-				} finally {
-					connectionCount = 0;
-					engine.dispose();
-				}
-			}
+		/** On the shard's thread, after each update. */
+		private void afterUpdate () {
+			// A retiring shard is done when even connections that never got as far as the acceptor are gone.
+			if (index >= activeCount && incoming.isEmpty() && engine.connectionCount() == 0 && retire(this)) server.dispose();
 		}
 
 		// --- The shard's server sees the shared socket through these ---
@@ -403,6 +442,22 @@ public final class ShardedQuicServer implements Disposable {
 			if (datagram == null) return null;
 			packet.put(datagram.data);
 			return datagram.from;
+		}
+
+		/** A shard's datagrams come from the socket's thread, which {@linkplain #wakeup() says} when one has. */
+		@Override
+		public void await (long timeoutNanos) {
+			// A wakeup can be used up by a lock taken since, so the queue is looked at, and no sleep is long.
+			if (timeoutNanos > 0 && incoming.isEmpty()) LockSupport.parkNanos(this, Math.min(MAX_SLEEP_NANOS, timeoutNanos));
+		}
+
+		@Override
+		public void wakeup () {
+			LockSupport.unpark(server.thread());
+		}
+
+		void begin () {
+			server.start();
 		}
 
 		@Override
