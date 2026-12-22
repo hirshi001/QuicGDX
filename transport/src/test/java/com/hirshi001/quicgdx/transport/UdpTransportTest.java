@@ -295,6 +295,211 @@ class UdpTransportTest {
 		assertNull(seen.poll());
 	}
 
+	// --- Receiving batches through native code ---
+
+	private UdpTransport openNative () {
+		UdpTransport transport = new UdpTransport(ANY_LOOPBACK_PORT, true);
+		opened.add(transport);
+		org.junit.jupiter.api.Assumptions.assumeTrue(transport.receivesNatively(), "no native receiving on this system");
+		return transport;
+	}
+
+	/** Receives batches until this many datagrams have come, giving each as its bytes after its sender. */
+	private static List<Object[]> awaitBatches (UdpTransport transport, DatagramBatch batch, int wanted) throws InterruptedException {
+		List<Object[]> received = new ArrayList<>();
+		while (received.size() < wanted) {
+			int count = transport.receive(batch);
+			assertEquals(count, batch.count);
+			for (int i = 0; i < count; i++) {
+				ByteBuffer packet = batch.packets[i];
+				assertEquals(0, packet.position());
+				byte[] bytes = new byte[packet.remaining()];
+				packet.get(bytes);
+				received.add(new Object[] {batch.addresses[i], bytes});
+			}
+			if (count == 0) Thread.sleep(1);
+		}
+		return received;
+	}
+
+	@Test
+	void nativeCodeIsUsedByItselfOnlyWhereItTakesABatchInOneCall () {
+		int support = com.hirshi001.quicgdx.ngtcp2.NativeUdp.support();
+		assertEquals(support == com.hirshi001.quicgdx.ngtcp2.NativeUdp.BATCHED, open().receivesNatively());
+		UdpTransport java = new UdpTransport(ANY_LOOPBACK_PORT, false);
+		opened.add(java);
+		assertTrue(!java.receivesNatively());
+		UdpTransport asked = new UdpTransport(ANY_LOOPBACK_PORT, true);
+		opened.add(asked);
+		assertEquals(support != com.hirshi001.quicgdx.ngtcp2.NativeUdp.NONE, asked.receivesNatively());
+	}
+
+	@Test
+	void nativeCodeReceivesBatchesWithTheirSendersAndLengths () throws Exception {
+		UdpTransport receiver = openNative(), first = open(), second = open();
+		DatagramBatch batch = new DatagramBatch(4, 32);
+		assertEquals(0, receiver.receive(batch));
+		assertEquals(0, batch.count);
+
+		// More than one batch holds, from two senders, each datagram a different length.
+		for (int i = 1; i <= 10; i++) {
+			int[] values = new int[i];
+			java.util.Arrays.fill(values, i);
+			(i % 2 == 0 ? first : second).send(receiver.localAddress(), bytes(values));
+		}
+		List<Object[]> received = awaitBatches(receiver, batch, 10);
+		assertEquals(10, received.size());
+		boolean[] seen = new boolean[11];
+		Object firstAddress = null, secondAddress = null;
+		for (Object[] datagram : received) {
+			byte[] data = (byte[])datagram[1];
+			int value = data[0];
+			assertEquals(value, data.length);
+			for (byte b : data)
+				assertEquals(value, b);
+			assertTrue(!seen[value], "datagram " + value + " came twice");
+			seen[value] = true;
+			UdpTransport sender = value % 2 == 0 ? first : second;
+			assertEquals(sender.localAddress(), datagram[0]);
+			// One address for a sender, however many datagrams it sends.
+			if (value % 2 == 0) {
+				if (firstAddress == null) firstAddress = datagram[0];
+				org.junit.jupiter.api.Assertions.assertSame(firstAddress, datagram[0]);
+			} else {
+				if (secondAddress == null) secondAddress = datagram[0];
+				org.junit.jupiter.api.Assertions.assertSame(secondAddress, datagram[0]);
+			}
+		}
+		assertEquals(0, receiver.receive(batch));
+
+		// The address works to answer with, and the one-at-a-time way of receiving still works beside it.
+		receiver.send((SocketAddress)firstAddress, bytes(42));
+		ByteBuffer reply = ByteBuffer.allocate(8);
+		assertEquals(receiver.localAddress(), awaitReceive(first, reply));
+		first.send(receiver.localAddress(), bytes(1, 2, 3));
+		ByteBuffer single = ByteBuffer.allocate(8);
+		assertEquals(first.localAddress(), awaitReceive(receiver, single));
+		assertEquals(3, single.position());
+
+		// A datagram longer than its buffer is cut to the buffer.
+		int[] tooLong = new int[40];
+		java.util.Arrays.fill(tooLong, 7);
+		first.send(receiver.localAddress(), bytes(tooLong));
+		assertEquals(32, ((byte[])awaitBatches(receiver, batch, 1).get(0)[1]).length);
+
+		// A batch of more than native code takes at once is filled as far as that.
+		DatagramBatch big = new DatagramBatch(100, 16);
+		for (int i = 0; i < 80; i++)
+			first.send(receiver.localAddress(), bytes(i));
+		List<Object[]> many = awaitBatches(receiver, big, 80);
+		for (int i = 0; i < 80; i++)
+			assertEquals(i, ((byte[])many.get(i)[1])[0]);
+	}
+
+	@Test
+	void nativeCodeGivesIpv6SendersAsJavaDoes () throws Exception {
+		InetSocketAddress anyPort6;
+		UdpTransport receiver6, sender6;
+		try {
+			anyPort6 = new InetSocketAddress(InetAddress.getByName("::1"), 0);
+			receiver6 = new UdpTransport(anyPort6, true);
+			opened.add(receiver6);
+			sender6 = new UdpTransport(anyPort6, false);
+			opened.add(sender6);
+		} catch (GdxRuntimeException ex) {
+			org.junit.jupiter.api.Assumptions.assumeTrue(false, "no IPv6 on this machine");
+			return;
+		}
+		org.junit.jupiter.api.Assumptions.assumeTrue(receiver6.receivesNatively(), "no native receiving on this system");
+		sender6.send(receiver6.localAddress(), bytes(6));
+		DatagramBatch batch = new DatagramBatch(4, 32);
+		Object[] datagram = awaitBatches(receiver6, batch, 1).get(0);
+		assertEquals(sender6.localAddress(), datagram[0]);
+		assertTrue(((InetSocketAddress)datagram[0]).getAddress() instanceof java.net.Inet6Address);
+
+		// The same datagram through Java gives the same answer.
+		receiver6.send(sender6.localAddress(), bytes(9));
+		assertEquals(receiver6.localAddress(), awaitBatches(sender6, batch, 1).get(0)[0]);
+	}
+
+	@Test
+	void aBatchPutTogetherByHandIsReceivedThroughJava () throws Exception {
+		UdpTransport receiver = openNative(), sender = open();
+		DatagramBatch batch = new DatagramBatch(2, 16);
+		// Not a direct buffer, which native code cannot write to.
+		batch.packets[0] = ByteBuffer.allocate(16);
+		sender.send(receiver.localAddress(), bytes(5, 5));
+		Object[] datagram = awaitBatches(receiver, batch, 1).get(0);
+		assertEquals(sender.localAddress(), datagram[0]);
+		assertEquals(2, ((byte[])datagram[1]).length);
+	}
+
+	@Test
+	void disposingWhileNativeCodeReceivesIsSafe () throws Exception {
+		for (int round = 0; round < 50; round++) {
+			UdpTransport receiver = new UdpTransport(ANY_LOOPBACK_PORT, true);
+			opened.add(receiver);
+			org.junit.jupiter.api.Assumptions.assumeTrue(receiver.receivesNatively(), "no native receiving on this system");
+			UdpTransport sender = open();
+			java.util.concurrent.atomic.AtomicReference<Throwable> ended = new java.util.concurrent.atomic.AtomicReference<>();
+			java.util.concurrent.CountDownLatch running = new java.util.concurrent.CountDownLatch(1);
+			Thread thread = new Thread( () -> {
+				DatagramBatch batch = new DatagramBatch(8, 64);
+				try {
+					while (true) {
+						receiver.receive(batch);
+						running.countDown();
+					}
+				} catch (Throwable ex) {
+					ended.set(ex);
+				}
+			});
+			thread.start();
+			running.await();
+			for (int i = 0; i < 20; i++)
+				sender.send(receiver.localAddress(), bytes(i));
+			receiver.dispose();
+			thread.join(5000);
+			assertTrue(!thread.isAlive());
+			assertTrue(ended.get() instanceof IllegalStateException, String.valueOf(ended.get()));
+			sender.dispose();
+		}
+	}
+
+	@Test
+	void comparesTheTwoWaysOfReceivingBatches () throws Exception {
+		for (boolean natively : new boolean[] {false, true, false, true}) {
+			UdpTransport receiver = new UdpTransport(ANY_LOOPBACK_PORT, natively);
+			opened.add(receiver);
+			if (natively && !receiver.receivesNatively()) continue;
+			UdpTransport sender = open();
+			DatagramBatch batch = new DatagramBatch(32, 1501);
+			ByteBuffer datagram = ByteBuffer.allocateDirect(1200);
+			int total = 60_000, received = 0, calls = 0;
+			long start = System.nanoTime(), receiving = 0;
+			for (int sent = 0; sent < total || received < sent;) {
+				// A burst small enough for the socket's buffer to hold, then everything that came of it.
+				for (int i = 0; i < 16 && sent < total; i++, sent++) {
+					datagram.clear();
+					sender.send(receiver.localAddress(), datagram);
+				}
+				long before = System.nanoTime();
+				int count;
+				while ((count = receiver.receive(batch)) > 0) {
+					received += count;
+					calls++;
+				}
+				receiving += System.nanoTime() - before;
+				if (System.nanoTime() - start > 8_000_000_000L) break;
+			}
+			System.out.println((natively ? "native" : "java  ") + " receive: " + receiving / Math.max(1, received) + " ns per datagram, "
+				+ received + " datagrams in " + calls + " calls");
+			assertTrue(received > total * 9 / 10, "only " + received + " of " + total + " arrived");
+			receiver.dispose();
+			sender.dispose();
+		}
+	}
+
 	@Test
 	void aSelectorMustBeGiven () {
 		assertThrows(IllegalArgumentException.class, () -> open().register(null));
