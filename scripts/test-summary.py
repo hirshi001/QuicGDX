@@ -69,6 +69,8 @@ target = os.environ.get("GITHUB_STEP_SUMMARY")
 if target:
     with open(target, "a", encoding="utf-8") as out:
         out.write(text)
+    # In the job's log as well, where it can be read without opening the run's page.
+    sys.stdout.write(text)
     for module, test, why in failures:
         why = why.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
         print("::error title=%s: %s %s::%s" % (title, module, test, why or "failed"))
