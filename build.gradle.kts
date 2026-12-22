@@ -63,11 +63,22 @@ subprojects {
         "testRuntimeOnly"(libs.findLibrary("junit-platform-launcher").get())
     }
 
+    // With -Pquicgdx.prebuiltNatives, the natives jars already in place are used as they are and nothing native is built.
+    // For a machine without the tools to build them, such as Windows, given jars that were built elsewhere.
+    if (providers.gradleProperty("quicgdx.prebuiltNatives").isPresent) {
+        tasks.matching { it.name.startsWith("jnigen") || it.name.startsWith("buildOpenssl") }.configureEach { enabled = false }
+    }
+
     tasks.withType<Test>().configureEach {
         useJUnitPlatform()
-        // The first test process to need a newly built native library copies it out of its jar to a shared place. Several
-        // doing so at once leave a file that macOS refuses to load, so one module's tests go first, alone.
-        if (project.name != "ngtcp2") mustRunAfter(":ngtcp2:test")
+        // Each module's tests get a temporary directory of their own. The loader copies a native library out of its jar
+        // to the temporary directory the first time it is needed there, and two modules' tests starting at once and
+        // sharing one would write the same file together: one then runs a library the other is still writing, which
+        // crashes it. Ordering the tasks does not prevent that, as a task whose result comes from the build cache does
+        // not run.
+        val testTmp = layout.buildDirectory.dir("tmp/test-tmpdir")
+        doFirst { testTmp.get().asFile.mkdirs() }
+        systemProperty("java.io.tmpdir", testTmp.get().asFile.absolutePath)
     }
 
     // Every jar carries the licence and the notices that must go with it.
