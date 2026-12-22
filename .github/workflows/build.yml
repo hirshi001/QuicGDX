@@ -60,6 +60,7 @@ jobs:
           path: |
             */build/reports/tests
             */build/test-results
+            */hs_err_pid*.log
           if-no-files-found: ignore
 
   # The browser clients' test pages, compiled by TeaVM and by GWT, run in headless Chrome against a real server.
@@ -167,4 +168,5 @@ jobs:
           path: |
             */build/reports/tests
             */build/test-results
+            */hs_err_pid*.log
           if-no-files-found: ignore
