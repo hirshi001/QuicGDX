@@ -1,5 +1,6 @@
 package com.hirshi001.quicgdx.client;
 
+import com.hirshi001.quicgdx.SendBudget;
 import com.hirshi001.quicgdx.QuicConnection;
 import com.hirshi001.quicgdx.QuicStream;
 import com.hirshi001.quicgdx.StreamListener;
@@ -7,7 +8,14 @@ import com.hirshi001.quicgdx.engine.EngineStream;
 import com.hirshi001.quicgdx.engine.EngineStreamListener;
 
 /** Presents a stream of the QUIC engine as a {@link QuicStream}. */
-final class QuicStreamAdapter implements QuicStream, EngineStreamListener {
+final class QuicStreamAdapter implements QuicStream, EngineStreamListener, SendBudget.Holder {
+	private final SendBudget sendBudget = new SendBudget();
+
+	@Override
+	public SendBudget sendBudget () {
+		return sendBudget;
+	}
+
 	private final QuicConnectionAdapter connection;
 	EngineStream stream;
 	StreamListener listener;

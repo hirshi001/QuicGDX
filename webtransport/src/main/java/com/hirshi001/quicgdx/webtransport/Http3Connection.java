@@ -275,24 +275,32 @@ final class Http3Connection implements EngineConnectionListener {
 	}
 
 	/** The engine's scheduler: asks the session's about the session's streams, and puts HTTP/3's own ahead of them. */
-	private EngineStream firstToSend (EngineConnection connection, List<EngineStream> ready, boolean datagramWaiting,
-		EngineSendBudget budget) {
+	private EngineSendBudget firstToSend (EngineConnection connection, List<EngineStream> ready, boolean datagramWaiting,
+		int remaining) {
 		WtSession current = session;
 		if (current == null || current.scheduler == null) return null;
 		for (int i = 0, n = ready.size(); i < n; i++) {
 			EngineStream stream = ready.get(i);
 			Object owner = stream.getUserObject();
 			// A control stream, or the request that carries the session's own messages: nothing should hold these up.
-			if (!(owner instanceof WtStream) || ((WtStream)owner).session != current) return stream;
+			if (!(owner instanceof WtStream) || ((WtStream)owner).session != current) return EngineSendBudget.of(stream);
 		}
 		readyStreams.ready = ready;
+		WebTransportSendBudget answer;
 		try {
-			WebTransportStream chosen = current.scheduler.next(current, readyStreams, datagramWaiting, budget);
-			if (chosen instanceof WtStream && ((WtStream)chosen).session == current) return ((WtStream)chosen).engineStream;
-			return null;
+			answer = current.scheduler.next(current, readyStreams, datagramWaiting, remaining);
 		} finally {
 			readyStreams.ready = null;
 		}
+		if (answer == null) return null;
+		WebTransportStream chosen = answer.stream();
+		if (chosen == null) return answer.holds() ? EngineSendBudget.hold() : null;
+		if (!(chosen instanceof WtStream) || ((WtStream)chosen).session != current) return null;
+		EngineStream engineStream = ((WtStream)chosen).engineStream;
+		if (engineStream == null) return null;
+		EngineSendBudget result = answer.limit() > 0 ? EngineSendBudget.of(answer.limit(), engineStream)
+			: EngineSendBudget.of(engineStream);
+		return answer.holds() ? result.thenHold() : result;
 	}
 
 	/** The engine's list of streams, seen as the session's: each one's user object is its stream. Not a copy. */

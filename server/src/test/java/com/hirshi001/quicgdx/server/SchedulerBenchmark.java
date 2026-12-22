@@ -12,6 +12,7 @@ import com.hirshi001.quicgdx.ConnectOptions;
 import com.hirshi001.quicgdx.ConnectionListener;
 import com.hirshi001.quicgdx.QuicConnection;
 import com.hirshi001.quicgdx.QuicStream;
+import com.hirshi001.quicgdx.SendBudget;
 import com.hirshi001.quicgdx.SendScheduler;
 import com.hirshi001.quicgdx.StreamListener;
 import com.hirshi001.quicgdx.client.NativeQuicClient;
@@ -138,14 +139,13 @@ public final class SchedulerBenchmark {
 		System.out.println(megabytes + " MB over " + busy + " streams, with " + idle + " more open and idle");
 
 		int[] asked = {0};
-		SendScheduler first = (c, ready, datagramWaiting, budget) -> {
+		SendScheduler first = (c, ready, datagramWaiting, remaining) -> {
 			asked[0]++;
-			return ready.get(0);
+			return SendBudget.of(ready.get(0));
 		};
-		SendScheduler shared = (c, ready, datagramWaiting, budget) -> {
+		SendScheduler shared = (c, ready, datagramWaiting, remaining) -> {
 			asked[0]++;
-			budget.limit(150);
-			return ready.get(0);
+			return SendBudget.of(150, ready.get(0));
 		};
 		String[] names = {"no scheduler", "one stream per packet", "150 bytes of each stream"};
 		SendScheduler[] schedulers = {null, first, shared};

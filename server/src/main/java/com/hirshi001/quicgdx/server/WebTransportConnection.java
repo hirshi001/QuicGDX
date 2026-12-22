@@ -1,7 +1,7 @@
 package com.hirshi001.quicgdx.server;
 
-import com.hirshi001.quicgdx.client.SendBudgetAdapter;
-import com.hirshi001.quicgdx.engine.EngineSendBudget;
+import com.hirshi001.quicgdx.webtransport.WebTransportSendBudget;
+import com.hirshi001.quicgdx.SendBudget;
 import com.hirshi001.quicgdx.SendScheduler;
 import java.util.AbstractList;
 import java.util.List;
@@ -27,7 +27,6 @@ final class WebTransportConnection implements QuicConnection, WebTransportSessio
 	private Object userObject;
 
 	private SendScheduler scheduler;
-	private final SendBudgetAdapter sendBudget = new SendBudgetAdapter();
 	private final ReadyStreams readyStreams = new ReadyStreams();
 
 	private boolean closeRequested;
@@ -88,18 +87,26 @@ final class WebTransportConnection implements QuicConnection, WebTransportSessio
 	}
 
 	/** The session's scheduler: asks the application's, in terms of the streams the application knows. */
-	private WebTransportStream firstToSend (WebTransportSession session, List<WebTransportStream> ready,
-		boolean datagramWaiting, EngineSendBudget budget) {
+	private WebTransportSendBudget firstToSend (WebTransportSession session, List<WebTransportStream> ready,
+		boolean datagramWaiting, int remaining) {
 		SendScheduler current = scheduler;
 		if (current == null) return null;
 		readyStreams.ready = ready;
-		sendBudget.budget = budget;
+		SendBudget answer;
 		try {
-			QuicStream chosen = current.next(this, readyStreams, datagramWaiting, sendBudget);
-			return chosen instanceof Stream && chosen.connection() == this ? ((Stream)chosen).stream : null;
+			answer = current.next(this, readyStreams, datagramWaiting, remaining);
 		} finally {
 			readyStreams.ready = null;
 		}
+		if (answer == null) return null;
+		QuicStream chosen = answer.stream();
+		if (chosen == null) return answer.holds() ? WebTransportSendBudget.hold() : null;
+		if (!(chosen instanceof Stream) || chosen.connection() != this) return null;
+		WebTransportStream stream = ((Stream)chosen).stream;
+		if (stream == null) return null;
+		WebTransportSendBudget result = answer.limit() > 0 ? WebTransportSendBudget.of(answer.limit(), stream)
+			: WebTransportSendBudget.of(stream);
+		return answer.holds() ? result.thenHold() : result;
 	}
 
 	/** The session's list of streams, seen as the application's: each stream's user object is its adapter. Not a copy. */
@@ -162,7 +169,14 @@ final class WebTransportConnection implements QuicConnection, WebTransportSessio
 		if (listener != null) listener.onClosed(this, QuicConnectionAdapter.toCloseReason(reason));
 	}
 
-	private final class Stream implements QuicStream, WebTransportStreamListener {
+	private final class Stream implements QuicStream, WebTransportStreamListener, SendBudget.Holder {
+		private final SendBudget sendBudget = new SendBudget();
+
+		@Override
+		public SendBudget sendBudget () {
+			return sendBudget;
+		}
+
 		WebTransportStream stream;
 		StreamListener listener;
 

@@ -6,7 +6,14 @@ import com.hirshi001.quicgdx.engine.EngineStream;
 import com.hirshi001.quicgdx.engine.EngineStreamListener;
 
 /** A stream of a {@link WtSession}: a QUIC stream, past the few bytes at its start that say which session it is for. */
-final class WtStream implements WebTransportStream {
+final class WtStream implements WebTransportStream, WebTransportSendBudget.Holder {
+	private final WebTransportSendBudget sendBudget = new WebTransportSendBudget();
+
+	@Override
+	public WebTransportSendBudget sendBudget () {
+		return sendBudget;
+	}
+
 	private final Http3Connection http3;
 	EngineStream engineStream;
 	private final boolean local;

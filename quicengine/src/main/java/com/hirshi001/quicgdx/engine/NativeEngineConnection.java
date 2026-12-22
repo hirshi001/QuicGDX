@@ -45,7 +45,6 @@ final class NativeEngineConnection implements EngineConnection, ConnectionCallba
 	private final long[] readyUnsent = new long[64];
 	private final long[] planIds = new long[NativeConnection.MAX_SEND_PLAN];
 	private final int[] planLimits = new int[NativeConnection.MAX_SEND_PLAN];
-	private final Budget budget = new Budget();
 	private final ArrayList<EngineStream> ready = new ArrayList<>();
 
 	/** Whether the scheduler kept something back, and the engine has this connection down to be asked again. */
@@ -175,60 +174,48 @@ final class NativeEngineConnection implements EngineConnection, ConnectionCallba
 			ready.add(stream);
 		}
 		int planned = 0;
+		boolean hold = false;
 		// Close to what a packet carries of streams, once its own needs are met.
 		int size = NativeConnection.maxDatagramSize(handle);
-		budget.room = size > 0 ? size : 1100;
-		budget.hold = false;
+		long room = size > 0 ? size : 1100;
 		try {
 			// Once to begin with, whatever is waiting, and then for as long as there are streams left to name.
-			while (planned < planIds.length && budget.room > 0 && (planned == 0 || !ready.isEmpty())) {
-				budget.limit = 0;
-				EngineStream chosen = scheduler.next(this, ready, datagramWaiting, budget);
+			while (planned < planIds.length && room > 0 && (planned == 0 || !ready.isEmpty())) {
+				EngineSendBudget answer = scheduler.next(this, ready, datagramWaiting, (int)room);
+				if (answer == null) break;
+				EngineStream chosen = answer.stream();
+				int limit = answer.limit();
+				boolean holds = answer.holds();
+				if (chosen == null) {
+					hold = holds;
+					break;
+				}
 				if (!(chosen instanceof NativeEngineStream) || chosen.connection() != this || chosen.id() < 0) break;
 				NativeEngineStream stream = (NativeEngineStream)chosen;
 				// Each stream is named once for a packet, or a limit would mean nothing.
 				if (!ready.remove(stream)) break;
 				planIds[planned] = stream.id();
-				planLimits[planned] = budget.limit;
+				planLimits[planned] = limit;
 				planned++;
-				if (budget.hold) break;
-				long take = Math.min(stream.unsent, budget.room);
-				if (budget.limit > 0) take = Math.min(take, budget.limit);
+				if (holds) {
+					hold = true;
+					break;
+				}
+				long take = Math.min(stream.unsent, room);
+				if (limit > 0) take = Math.min(take, limit);
 				// What it costs the packet to say which stream the bytes belong to, and where.
-				budget.room -= take + 8;
+				room -= take + 8;
 			}
 		} catch (Throwable ex) {
 			engine.listenerFailed(ex);
 			planned = 0;
-			budget.hold = false;
+			hold = false;
 		} finally {
 			ready.clear();
 		}
-		if (planned > 0 || budget.hold) NativeConnection.setSendPlan(handle, planIds, planLimits, planned, budget.hold);
+		if (planned > 0 || hold) NativeConnection.setSendPlan(handle, planIds, planLimits, planned, hold);
 		// What was kept back is offered to the scheduler again the next time the engine advances.
-		if (budget.hold) engine.heldBack(this);
-	}
-
-	private static final class Budget implements EngineSendBudget {
-		long room;
-		int limit;
-		boolean hold;
-
-		@Override
-		public void hold () {
-			hold = true;
-		}
-
-		@Override
-		public int remaining () {
-			return (int)Math.max(0, room);
-		}
-
-		@Override
-		public void limit (int maxBytes) {
-			if (maxBytes <= 0) throw new IllegalArgumentException("maxBytes must be above zero: " + maxBytes);
-			limit = maxBytes;
-		}
+		if (hold) engine.heldBack(this);
 	}
 
 	@Override

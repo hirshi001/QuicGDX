@@ -409,14 +409,14 @@ class NativeQuicEngineTest {
 		EngineConnection connection = startConnected(arrivals);
 		int[] asked = {0};
 		// The highest number first.
-		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
+		connection.setSendScheduler( (c, ready, datagramWaiting, remaining) -> {
 			asked[0]++;
 			assertSame(connection, c);
 			assertFalse(ready.isEmpty(), "asked with nothing to choose from");
 			EngineStream best = ready.get(0);
 			for (EngineStream stream : ready)
 				if ((Integer)stream.getUserObject() > (Integer)best.getUserObject()) best = stream;
-			return best;
+			return EngineSendBudget.of(best);
 		});
 		writeThreeStreams(connection, 300_000);
 		assertTrue(network.runUntil( () -> arrivals.finished.size() == 3, 60));
@@ -454,17 +454,16 @@ class NativeQuicEngineTest {
 		// with those two spoken for is stream 0.
 		List<Integer> rooms = new ArrayList<>();
 		int[] asks = {0};
-		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
+		connection.setSendScheduler( (c, ready, datagramWaiting, remaining) -> {
 			asks[0]++;
 			EngineStream wanted = null;
 			for (EngineStream stream : ready) {
 				int tag = (Integer)stream.getUserObject();
 				if (tag == 2 || (tag == 1 && wanted == null)) wanted = stream;
 			}
-			if (wanted == null) return null;
-			if (rooms.size() < 2) rooms.add(budget.remaining());
-			budget.limit((Integer)wanted.getUserObject() == 2 ? 600 : 300);
-			return wanted;
+			if (wanted == null) return EngineSendBudget.usual();
+			if (rooms.size() < 2) rooms.add(remaining);
+			return EngineSendBudget.of((Integer)wanted.getUserObject() == 2 ? 600 : 300, wanted);
 		});
 		writeThreeStreams(connection, 300_000);
 		assertTrue(network.runUntil( () -> arrivals.finished.size() == 3, 60));
@@ -482,8 +481,12 @@ class NativeQuicEngineTest {
 		assertEquals(rooms.get(0) - 608, (int)rooms.get(1));
 		assertTrue(asks[0] > 500, "asked only " + asks[0] + " times");
 
-		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
-			assertThrows(IllegalArgumentException.class, () -> budget.limit(0));
+		connection.setSendScheduler( (c, ready, datagramWaiting, remaining) -> {
+			assertThrows(IllegalArgumentException.class, () -> EngineSendBudget.of(0, ready.get(0)));
+			assertThrows(IllegalArgumentException.class, () -> EngineSendBudget.of(null));
+			// The same answer each time for a stream, so that nothing is made for every packet.
+			assertSame(EngineSendBudget.of(ready.get(0)), EngineSendBudget.of(5, ready.get(0)));
+			assertSame(EngineSendBudget.hold(), EngineSendBudget.usual().thenHold());
 			return null;
 		});
 		arrivals.finished.clear();
@@ -503,10 +506,10 @@ class NativeQuicEngineTest {
 
 		// A scheduler that always names a stream makes datagrams wait until no stream has anything left.
 		boolean[] sawDatagramWaiting = {false};
-		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
+		connection.setSendScheduler( (c, ready, datagramWaiting, remaining) -> {
 			sawDatagramWaiting[0] |= datagramWaiting;
 			// With only the datagram left, there is no stream to name, and it goes.
-			return ready.isEmpty() ? null : ready.get(0);
+			return ready.isEmpty() ? null : EngineSendBudget.of(ready.get(0));
 		});
 		arrivals.finished.clear();
 		arrivals.streamBytesBeforeDatagram = -1;
@@ -525,12 +528,11 @@ class NativeQuicEngineTest {
 		network.settle();
 		boolean[] paused = {true};
 		int[] asks = {0}, alone = {0}, empty = {0};
-		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
+		connection.setSendScheduler( (c, ready, datagramWaiting, remaining) -> {
 			asks[0]++;
 			if (ready.size() == 1 && !datagramWaiting) alone[0]++;
 			if (ready.isEmpty()) empty[0]++;
-			if (paused[0]) budget.hold();
-			return null;
+			return paused[0] ? EngineSendBudget.hold() : EngineSendBudget.usual();
 		});
 
 		// A datagram on its own is asked about, and kept back.
@@ -572,13 +574,12 @@ class NativeQuicEngineTest {
 		Arrivals arrivals = new Arrivals();
 		EngineConnection connection = startConnected(arrivals);
 		boolean[] paused = {true};
-		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
+		connection.setSendScheduler( (c, ready, datagramWaiting, remaining) -> {
 			if (!paused[0]) return null;
 			// Stream 1 and nothing else.
-			budget.hold();
 			for (EngineStream stream : ready)
-				if ((Integer)stream.getUserObject() == 1) return stream;
-			return null;
+				if ((Integer)stream.getUserObject() == 1) return EngineSendBudget.of(stream).thenHold();
+			return EngineSendBudget.hold();
 		});
 		writeThreeStreams(connection, 50_000);
 		assertTrue(network.runUntil( () -> arrivals.finished.size() == 1, 60));
@@ -597,7 +598,7 @@ class NativeQuicEngineTest {
 		EngineConnection connection = startConnected(arrivals);
 		// Naming a stream of another connection, or nothing sensible, leaves the usual order.
 		EngineStream[] foreign = new EngineStream[1];
-		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> foreign[0]);
+		connection.setSendScheduler( (c, ready, datagramWaiting, remaining) -> EngineSendBudget.of(foreign[0]));
 		Recorder other = new Recorder();
 		EngineConnection second = client.engine.connect(server.address, options, other, network.now);
 		foreign[0] = second.openStream(false, null);
@@ -605,7 +606,7 @@ class NativeQuicEngineTest {
 		assertTrue(network.runUntil( () -> arrivals.finished.size() == 3, 60));
 
 		// One that throws does not stop anything being sent, and the failure reaches whoever drives the engine.
-		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
+		connection.setSendScheduler( (c, ready, datagramWaiting, remaining) -> {
 			throw new IllegalStateException("scheduler");
 		});
 		arrivals.finished.clear();

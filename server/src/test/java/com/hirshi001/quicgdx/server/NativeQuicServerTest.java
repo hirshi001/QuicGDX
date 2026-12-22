@@ -24,6 +24,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import com.hirshi001.quicgdx.SendBudget;
 import com.hirshi001.quicgdx.CloseReason;
 import com.hirshi001.quicgdx.ConnectOptions;
 import com.hirshi001.quicgdx.ConnectionListener;
@@ -465,12 +466,12 @@ class NativeQuicServerTest {
 
 	/** Has the server open three streams, write as much to each, and send the highest-numbered first. */
 	private void sendThreeStreamsHighestFirst (QuicConnection connection) {
-		connection.setSendScheduler( (c, ready, datagramWaiting, budget) -> {
+		connection.setSendScheduler( (c, ready, datagramWaiting, remaining) -> {
 			assertSame(connection, c);
 			QuicStream best = ready.get(0);
 			for (QuicStream stream : ready)
 				if ((Integer)stream.getUserObject() > (Integer)best.getUserObject()) best = stream;
-			return best;
+			return SendBudget.of(best);
 		});
 		for (int tag = 0; tag < 3; tag++) {
 			byte[] payload = new byte[300_000];

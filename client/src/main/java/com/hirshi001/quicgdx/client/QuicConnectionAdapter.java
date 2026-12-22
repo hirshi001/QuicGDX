@@ -1,5 +1,6 @@
 package com.hirshi001.quicgdx.client;
 
+import com.hirshi001.quicgdx.SendBudget;
 import com.hirshi001.quicgdx.engine.EngineSendBudget;
 import com.hirshi001.quicgdx.SendScheduler;
 import java.util.AbstractList;
@@ -24,7 +25,6 @@ import com.hirshi001.quicgdx.engine.EngineStreamListener;
  */
 public final class QuicConnectionAdapter implements QuicConnection, EngineConnectionListener {
 	private SendScheduler scheduler;
-	private final SendBudgetAdapter sendBudget = new SendBudgetAdapter();
 	private final ReadyStreams readyStreams = new ReadyStreams();
 	private EngineConnection connection;
 	private ConnectionListener listener;
@@ -56,18 +56,26 @@ public final class QuicConnectionAdapter implements QuicConnection, EngineConnec
 	}
 
 	/** The engine's scheduler: asks the application's, in terms of the streams the application knows. */
-	private EngineStream firstToSend (EngineConnection connection, List<EngineStream> ready, boolean datagramWaiting,
-		EngineSendBudget budget) {
+	private EngineSendBudget firstToSend (EngineConnection connection, List<EngineStream> ready, boolean datagramWaiting,
+		int remaining) {
 		SendScheduler current = scheduler;
 		if (current == null) return null;
 		readyStreams.ready = ready;
-		sendBudget.budget = budget;
+		SendBudget answer;
 		try {
-			QuicStream chosen = current.next(this, readyStreams, datagramWaiting, sendBudget);
-			return chosen instanceof QuicStreamAdapter && chosen.connection() == this ? ((QuicStreamAdapter)chosen).stream : null;
+			answer = current.next(this, readyStreams, datagramWaiting, remaining);
 		} finally {
 			readyStreams.ready = null;
 		}
+		if (answer == null) return null;
+		QuicStream chosen = answer.stream();
+		if (chosen == null) return answer.holds() ? EngineSendBudget.hold() : null;
+		if (!(chosen instanceof QuicStreamAdapter) || chosen.connection() != this) return null;
+		EngineStream engineStream = ((QuicStreamAdapter)chosen).stream;
+		if (engineStream == null) return null;
+		EngineSendBudget result = answer.limit() > 0 ? EngineSendBudget.of(answer.limit(), engineStream)
+			: EngineSendBudget.of(engineStream);
+		return answer.holds() ? result.thenHold() : result;
 	}
 
 	/**

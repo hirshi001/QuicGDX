@@ -5,7 +5,14 @@ import java.util.Arrays;
 import com.hirshi001.quicgdx.ngtcp2.NativeConnection;
 
 /** A stream of an {@link NativeEngineConnection}. */
-final class NativeEngineStream implements EngineStream {
+final class NativeEngineStream implements EngineStream, EngineSendBudget.Holder {
+	private final EngineSendBudget sendBudget = new EngineSendBudget();
+
+	@Override
+	public EngineSendBudget sendBudget () {
+		return sendBudget;
+	}
+
 	private Object userObject;
 	/** How much was waiting to be sent when the scheduler was last shown this stream. */
 	long unsent;
