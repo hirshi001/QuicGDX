@@ -48,6 +48,7 @@ class ShardedQuicServerTest {
 
 	private ShardedQuicServer server;
 	private int receiveBatchSize = 32;
+	private int datagramPoolSize = 1024;
 	private final List<NativeQuicClient> clients = new ArrayList<>();
 	private final List<LoopbackClient> clientParts = new ArrayList<>();
 
@@ -118,6 +119,7 @@ class ShardedQuicServerTest {
 		QuicServerConfig config = new QuicServerConfig(0, certificate.certificatePem, certificate.privateKeyPem);
 		config.bindAddress = "127.0.0.1";
 		config.receiveBatchSize = receiveBatchSize;
+		config.datagramPoolSize = datagramPoolSize;
 		start(config, SHARDS, new DefaultConnectionIdHandler());
 	}
 
@@ -280,6 +282,18 @@ class ShardedQuicServerTest {
 	@Test
 	void datagramsCanBeHandedOverOneAtATime () {
 		receiveBatchSize = 1;
+		connectionsAreSpreadOverThreadsAndEachStaysOnItsOwn();
+	}
+
+	@Test
+	void theSmallestPoolLosesNothing () {
+		datagramPoolSize = 1;
+		connectionsAreSpreadOverThreadsAndEachStaysOnItsOwn();
+	}
+
+	@Test
+	void aPoolThatIsNotAPowerOfTwoLosesNothing () {
+		datagramPoolSize = 3;
 		connectionsAreSpreadOverThreadsAndEachStaysOnItsOwn();
 	}
 
@@ -453,6 +467,9 @@ class ShardedQuicServerTest {
 		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(config, 0));
 		QuicServerConfig badBatch = new QuicServerConfig(config), badPacket = new QuicServerConfig(config);
 		badBatch.receiveBatchSize = 0;
+		QuicServerConfig badPool = new QuicServerConfig(config);
+		badPool.datagramPoolSize = 0;
+		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(badPool, 2));
 		badPacket.maxPacketSize = 1000;
 		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(badBatch, 2));
 		assertThrows(IllegalArgumentException.class, () -> ShardedQuicServer.create(badPacket, 2));

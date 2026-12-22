@@ -41,11 +41,6 @@ public final class ShardedQuicServer implements Disposable {
 	public static final int MAX_SHARDS = 256;
 	/** How many datagrams may wait for a shard that is busy. More than that are dropped, as a network would. */
 	private static final int QUEUE_CAPACITY = 8192;
-	/**
-	 * How many emptied datagram holders each shard keeps for reuse, a power of two. Enough that none is made while a shard
-	 * keeps up; a shard that falls further behind than this has new ones made for it, which are then not all kept.
-	 */
-	private static final int SPARE_DATAGRAMS = 1024;
 	/** The longest a shard sleeps when it has nothing to do, in case something it was not told of needs doing. */
 	private static final long MAX_SLEEP_NANOS = 10_000_000;
 
@@ -99,6 +94,8 @@ public final class ShardedQuicServer implements Disposable {
 			throw new IllegalArgumentException("maxPacketSize must be from 1200 to 65527: " + config.maxPacketSize);
 		if (config.receiveBatchSize < 1 || config.receiveBatchSize > 1024)
 			throw new IllegalArgumentException("receiveBatchSize must be from 1 to 1024: " + config.receiveBatchSize);
+		if (config.datagramPoolSize < 1 || config.datagramPoolSize > 65536)
+			throw new IllegalArgumentException("datagramPoolSize must be from 1 to 65536: " + config.datagramPoolSize);
 
 		this.connectionIds = connectionIds;
 		this.config = new QuicServerConfig(config);
@@ -414,8 +411,9 @@ public final class ShardedQuicServer implements Disposable {
 		/** Where the next item is taken from and where the next is put. Each is written by one thread only. */
 		private volatile long head, tail;
 
-		/** @param capacity a power of two */
+		/** @param capacity at least 1; rounded up to a power of two */
 		Ring (int capacity) {
+			capacity = capacity <= 1 ? 1 : Integer.highestOneBit(capacity - 1) << 1;
 			items = new Object[capacity];
 			mask = capacity - 1;
 		}
@@ -449,7 +447,7 @@ public final class ShardedQuicServer implements Disposable {
 		final EventLoopQuicServer server;
 		final ArrayBlockingQueue<Datagram> incoming = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
 		/** Holders the shard has emptied, for the socket's thread to fill again. */
-		final Ring<Datagram> spare = new Ring<>(SPARE_DATAGRAMS);
+		final Ring<Datagram> spare = new Ring<>(config.datagramPoolSize);
 		/** Whether the socket's thread has yet to wake this shard for what it has queued. Only that thread's. */
 		boolean wakePending;
 
