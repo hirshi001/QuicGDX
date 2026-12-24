@@ -116,12 +116,13 @@ public final class Smoke {
 		int datagrams, accepted, connected;
 		String lastSender = "nobody";
 
-		EchoServer (SelfSignedCertificate certificate, boolean nativeReceive) {
+		EchoServer (SelfSignedCertificate certificate, boolean nativeReceive) throws java.net.UnknownHostException {
 			QuicEngineConfig config = new QuicEngineConfig();
 			config.certificateChainPem = certificate.certificatePem;
 			config.privateKeyPem = certificate.privateKeyPem;
 			engine = new NativeQuicEngine(config);
-			transport = new UdpTransport(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), nativeReceive);
+			// By number: the loopback address Java gives is the IPv6 one on Android, which is not where the client connects.
+			transport = new UdpTransport(new InetSocketAddress(InetAddress.getByAddress(new byte[] {127, 0, 0, 1}), 0), nativeReceive);
 			engine.setAcceptor(connection -> {
 				accepted++;
 				return listener();
