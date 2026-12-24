@@ -32,15 +32,18 @@ check_slice() {
 			on && $1 == "minos" {print p, $2; exit}
 			/LC_VERSION_MIN_IPHONEOS/ {old = 1}
 			old && $1 == "version" {print platform, $2; exit}')"
-		[ "$build" = "$want_platform $min_version" ] \
-			|| fail "$binary ($arch) is built for platform and version '$build', not '$want_platform $min_version'"
+		# No simulator ran on arm64 before iOS 14, so the linker makes that the least for it whatever is asked.
+		local want_version="$min_version"
+		if [ "$want_platform" = 7 ] && [ "$arch" = arm64 ] && [ "${min_version%%.*}" -lt 14 ]; then want_version="14.0"; fi
+		[ "$build" = "$want_platform $want_version" ] \
+			|| fail "$binary ($arch) is built for platform and version '$build', not '$want_platform $want_version'"
 
 		local exported others
 		exported="$(nm -arch "$arch" -gU "$binary" | awk '{print $NF}')"
 		others="$(echo "$exported" | grep -v '^_Java_' || true)"
 		[ -z "$others" ] || fail "$binary ($arch) exports more than JNI functions: $(echo "$others" | head -5 | tr '\n' ' ')"
 		echo "$exported" | grep -q "^$must_export" || fail "$binary ($arch) does not export $must_export"
-		echo "ok   $binary ($arch): $(echo "$exported" | wc -l | tr -d ' ') JNI functions, platform $want_platform, iOS $min_version"
+		echo "     $binary ($arch): $(echo "$exported" | wc -l | tr -d ' ') JNI functions, platform ${build% *}, iOS ${build#* }"
 	done
 }
 
