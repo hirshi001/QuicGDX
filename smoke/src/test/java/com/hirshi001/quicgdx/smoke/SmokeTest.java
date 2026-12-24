@@ -18,6 +18,6 @@ class SmokeTest {
 		String report = bytes.toString("UTF-8");
 		System.out.print(report);
 		assertTrue(ok, report);
-		assertTrue(report.contains("DONE 6 passed, 0 failed"), report);
+		assertTrue(report.contains("DONE 8 passed, 0 failed"), report);
 	}
 }

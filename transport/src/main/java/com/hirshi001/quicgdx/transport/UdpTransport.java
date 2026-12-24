@@ -266,6 +266,13 @@ public final class UdpTransport implements DatagramTransport {
 		return count;
 	}
 
+	/** Whether the 16 bytes at this place in {@link #meta} are an IPv4 address in IPv6 form: ten zeros, two 0xFF, the address. */
+	private boolean isMapped (int at) {
+		for (int i = 0; i < 10; i++)
+			if (meta.get(at + i) != 0) return false;
+		return meta.get(at + 10) == (byte)0xFF && meta.get(at + 11) == (byte)0xFF;
+	}
+
 	/** The sender that native code described at this place in {@link #meta}. */
 	private InetSocketAddress sender (int at) {
 		long high = meta.getLong(at + 8), low = meta.getLong(at + 16);
@@ -279,12 +286,15 @@ public final class UdpTransport implements DatagramTransport {
 		if (known != null && senderHigh[slot] == high && senderLow[slot] == low && senderRest[slot] == rest) return known;
 
 		int family = meta.get(at + 4), port = meta.getShort(at + 6) & 0xFFFF, scope = meta.getInt(at + 24);
-		byte[] bytes = new byte[family == 4 ? 4 : 16];
+		// An IPv4 address arrives in IPv6 form (::ffff:a.b.c.d) on a socket open to both, which Java's sockets are. It is
+		// given as the IPv4 address it is, as Java's own receiving gives it. Android's InetAddress does not do that itself.
+		boolean mapped = family != 4 && isMapped(at + 8);
+		int skip = mapped ? 12 : 0;
+		byte[] bytes = new byte[family == 4 || mapped ? 4 : 16];
 		for (int i = 0; i < bytes.length; i++)
-			bytes[i] = meta.get(at + 8 + i);
+			bytes[i] = meta.get(at + 8 + skip + i);
 		InetSocketAddress made;
 		try {
-			// An IPv4 address that arrives in IPv6 form, as on a socket open to both, comes out as an IPv4 one.
 			InetAddress address = InetAddress.getByAddress(bytes);
 			if (scope != 0 && address instanceof Inet6Address) address = Inet6Address.getByAddress(null, bytes, scope);
 			made = new InetSocketAddress(address, port);

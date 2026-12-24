@@ -37,7 +37,11 @@ adb shell "rm -rf $there && mkdir -p $there"
 adb push "$work"/smoke.jar "$work"/*.so "$there/" > /dev/null
 
 # Not an app: Android's own launcher for Java programs, as the shell's user. The libraries are found by the path given.
-adb shell "cd $there && CLASSPATH=$there/smoke.jar LD_LIBRARY_PATH=$there app_process -Djava.library.path=$there $there com.hirshi001.quicgdx.smoke.Smoke" \
+# The system's own are named after it, since Android's Java loads some of them the same way.
+system_libs=/system/lib
+case "$abi" in arm64-v8a | x86_64) system_libs=/system/lib64 ;; esac
+libs="$there:$system_libs:/vendor/${system_libs#/system/}"
+adb shell "cd $there && CLASSPATH=$there/smoke.jar LD_LIBRARY_PATH=$libs app_process -Djava.library.path=$libs $there com.hirshi001.quicgdx.smoke.Smoke" \
 	| tr -d '\r' | tee "$work/output.txt" || true
 adb shell "rm -rf $there" || true
 
