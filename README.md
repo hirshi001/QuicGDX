@@ -16,7 +16,8 @@ Not released yet (`0.1.0-SNAPSHOT`).
 |---|---|
 | Desktop | Works. Built and tested on macOS arm64 only. |
 | Browsers | Works with GWT and TeaVM. Tested in Chrome only. |
-| Android, iOS | Not supported yet. |
+| Android | Native libraries for Android 5.0 and later. Tried on emulators only: see [Android](#android). |
+| iOS | Not supported yet. |
 
 ## Modules
 
@@ -33,11 +34,12 @@ Not released yet (`0.1.0-SNAPSHOT`).
 | `quicengine` | 8 | The QUIC engine |
 | `transport` | 8 | UDP sockets |
 | `ngtcp2` | 8 | Native code |
+| `smoke` | 8 | Tries the client on a platform that cannot run the tests |
 | `examples` | 17 | A chat room |
 
 - Artifacts are `com.hirshi001:quicgdx-<module>`
-- Shared game code needs `core`. Desktop adds `client`, browsers add `gwt` or
-  `teavm`, the server adds `server`
+- Shared game code needs `core`. Desktop and Android add `client`, browsers
+  add `gwt` or `teavm`, the server adds `server`
 - GWT projects inherit `com.hirshi001.quicgdx.gwt.QuicGdxGwt`
 
 - All callbacks run inside `update()`. No threads are used.
@@ -214,6 +216,48 @@ Or let headless Chrome do it, as CI does:
 scripts/browser-test.sh teavm              # or gwt
 ```
 
+## Android
+
+Android uses the same `client` module as desktop, with its own native
+libraries. In the Android project:
+
+```kotlin
+dependencies {
+    implementation("com.hirshi001:quicgdx-client:$quicGdxVersion")
+    // For each of arm64-v8a, armeabi-v7a and x86_64:
+    natives("com.hirshi001:quicgdx-ngtcp2:$quicGdxVersion:natives-arm64-v8a")
+    natives("com.hirshi001:quicgdx-transport:$quicGdxVersion:natives-arm64-v8a")
+}
+```
+
+- `natives` is the configuration libGDX projects already copy `.so` files
+  from. Nothing is published yet, so for now build the jars (below) and take
+  them from `ngtcp2/build/jnigen/libs` and `transport/build/jnigen/libs`
+- The manifest needs `<uses-permission android:name="android.permission.INTERNET"/>`
+- Android 5.0 (API 21) and later. The libraries are aligned for 16 KB pages
+- Rules for R8 are in the jars
+- The 32-bit `x86` ABI is not built
+- `quicgdx-transport` is optional: without it, datagrams are received through
+  Java
+
+Build the libraries with the Android NDK, on macOS or Linux:
+
+```sh
+export NDK_HOME=/path/to/android-ndk
+./gradlew jnigenBuildAllAndroid jnigenPackageAllAndroid
+scripts/check-android-natives.sh           # look the results over
+```
+
+What has been checked, and what has not:
+
+- CI builds all three ABIs and checks each library's processor, alignment,
+  dependencies and exported symbols
+- CI runs `scripts/android-smoke.sh` on x86_64 emulators of Android 5.0 and
+  15: a server and a client in one process connect, echo a stream and a
+  datagram, and check certificates. It is started from the shell, not as an app
+- Not tried: a real device, the ARM libraries running, an app built with the
+  Android Gradle plugin and R8, or the unit tests on Android
+
 ## Native code
 
 The `ngtcp2` module downloads [ngtcp2](https://github.com/ngtcp2/ngtcp2) and
@@ -227,7 +271,7 @@ this project's C++ code (`ngtcp2/src/main/native`) into one library using
 ./gradlew :transport:jnigenBuildHost :transport:jnigenPackageAllDesktop  # the transport's small socket library
 ```
 
-Needs a C/C++ compiler, `perl` and `make`.
+Needs a C/C++ compiler, `perl` and `make`. For Android, see [Android](#android).
 
 ## Building
 
