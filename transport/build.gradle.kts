@@ -3,6 +3,9 @@ import com.badlogic.gdx.jnigen.commons.Os
 import com.badlogic.gdx.jnigen.gradle.JnigenExtension.ARM
 import com.badlogic.gdx.jnigen.gradle.JnigenExtension.x64
 import com.badlogic.gdx.jnigen.gradle.JnigenExtension.x86
+import java.nio.file.FileSystems
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 plugins {
     alias(libs.plugins.jnigen)
@@ -81,8 +84,14 @@ tasks.matching { it.name.startsWith("jnigenPackage") }.configureEach {
             from(noticeFiles)
             into(staging.resolve("META-INF"))
         }
+        // Written into the jar in place. Ant's zip task cannot update the iOS jar, whose entries jnigen names oddly.
         nativesJars.get().asFile.listFiles { file -> file.name.endsWith(".jar") }?.forEach { jar ->
-            ant.invokeMethod("zip", mapOf("destfile" to jar, "basedir" to staging, "update" to true))
+            FileSystems.newFileSystem(jar.toPath(), null as ClassLoader?).use { zip ->
+                Files.createDirectories(zip.getPath("META-INF"))
+                staging.resolve("META-INF").listFiles()?.forEach { notice ->
+                    Files.copy(notice.toPath(), zip.getPath("META-INF", notice.name), StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
         }
     }
 }
