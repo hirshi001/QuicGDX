@@ -98,8 +98,9 @@ public final class Smoke {
 				: support == NativeUdp.ONE_AT_A_TIME ? "receives one datagram a system call" : "not loaded: Java receives";
 		});
 
-		step("a datagram crosses between two sockets, received through Java", () -> crosses(false));
-		step("a datagram crosses between two sockets, received through native code where there is any", () -> crosses(true));
+		step("a datagram crosses between two sockets, received through Java", () -> crosses(false, false));
+		step("a datagram crosses between two sockets, received through native code where there is any", () -> crosses(true, false));
+		step("a socket bound to no address, as a client's is, sends and is answered", () -> crosses(false, true));
 		step("streams and datagrams echo, receiving through Java", () -> echo(certificate[0], false, true));
 		step("streams and datagrams echo, receiving through native code where there is any", () -> echo(certificate[0], true, true));
 		step("a certificate is accepted through an authority given to the client", () -> echo(certificate[0], false, false));
@@ -111,6 +112,9 @@ public final class Smoke {
 		final NativeQuicEngine engine;
 		final UdpTransport transport;
 		private final DatagramBatch batch = new DatagramBatch(16, 1501);
+		/** For saying how far things got when a step fails. */
+		int datagrams, accepted, connected;
+		String lastSender = "nobody";
 
 		EchoServer (SelfSignedCertificate certificate, boolean nativeReceive) {
 			QuicEngineConfig config = new QuicEngineConfig();
@@ -118,7 +122,19 @@ public final class Smoke {
 			config.privateKeyPem = certificate.privateKeyPem;
 			engine = new NativeQuicEngine(config);
 			transport = new UdpTransport(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), nativeReceive);
-			engine.setAcceptor(connection -> new EngineConnectionListener() {
+			engine.setAcceptor(connection -> {
+				accepted++;
+				return listener();
+			});
+		}
+
+		private EngineConnectionListener listener () {
+			return new EngineConnectionListener() {
+				@Override
+				public void onConnected (EngineConnection c) {
+					connected++;
+				}
+
 				@Override
 				public EngineStreamListener onStreamOpened (EngineConnection c, EngineStream stream) {
 					return new EngineStreamListener() {
@@ -138,14 +154,22 @@ public final class Smoke {
 				public void onDatagram (EngineConnection c, byte[] data, int offset, int length) {
 					c.sendDatagram(data, offset, length);
 				}
-			});
+			};
+		}
+
+		String progress () {
+			return "the server got " + datagrams + " datagrams, the last from " + lastSender + ", was asked to accept " + accepted
+				+ " connections and saw " + connected + " established";
 		}
 
 		/** In batches, as a server does, which is the receiving that native code can do. */
 		void update () {
 			while (transport.receive(batch) > 0) {
-				for (int i = 0; i < batch.count; i++)
+				for (int i = 0; i < batch.count; i++) {
+					datagrams++;
+					lastSender = String.valueOf(batch.addresses[i]);
 					engine.receive(batch.addresses[i], batch.packets[i], System.nanoTime());
+				}
 			}
 			engine.advance(System.nanoTime(), transport);
 		}
@@ -210,7 +234,8 @@ public final class Smoke {
 			server.update();
 			client.update();
 			if (System.nanoTime() > deadline)
-				throw new IllegalStateException("timed out waiting for " + waitingFor + (heard.closed == null ? "" : "; closed: " + heard.closed));
+				throw new IllegalStateException("timed out waiting for " + waitingFor + (heard.closed == null ? "" : "; closed: " + heard.closed)
+					+ "; " + server.progress());
 			Thread.sleep(1);
 		}
 	}
@@ -234,7 +259,7 @@ public final class Smoke {
 			if (byHash) options.serverCertificateHashes = new byte[][] {certificate.sha256()};
 			QuicConnection connection = client.connect(options, heard);
 			drive(server, client, heard, "the connection", () -> heard.connected || heard.closed != null);
-			check(heard.connected, "not connected: " + heard.closed);
+			check(heard.connected, "not connected: " + heard.closed + "; " + server.progress());
 			check(connection.protocol() == Protocol.QUIC, "protocol is " + connection.protocol());
 
 			byte[] payload = new byte[STREAM_BYTES];
@@ -269,9 +294,9 @@ public final class Smoke {
 	}
 
 	/** The sockets alone, without QUIC: what is sent arrives whole, and says rightly who sent it. */
-	private static String crosses (boolean nativeReceive) throws Exception {
+	private static String crosses (boolean nativeReceive, boolean fromAnyAddress) throws Exception {
 		InetSocketAddress loopback = new InetSocketAddress(InetAddress.getLoopbackAddress(), 0);
-		UdpTransport from = new UdpTransport(loopback, false);
+		UdpTransport from = new UdpTransport(fromAnyAddress ? new InetSocketAddress(0) : loopback, false);
 		UdpTransport to = new UdpTransport(loopback, nativeReceive);
 		try {
 			ByteBuffer packet = ByteBuffer.allocateDirect(1500);
@@ -293,8 +318,28 @@ public final class Smoke {
 			check(got.remaining() == 1200, "got " + got.remaining() + " bytes of 1200");
 			for (int i = 0; i < 1200; i++)
 				check(got.get(got.position() + i) == pattern(i), "byte " + i + " differs");
-			check(sender.equals(from.localAddress()), "sent from " + from.localAddress() + " but said to be from " + sender + " ("
-				+ ((InetSocketAddress)sender).getAddress().getClass().getSimpleName() + ")");
+			String said = sender + " (" + ((InetSocketAddress)sender).getAddress().getClass().getSimpleName() + ")";
+			if (fromAnyAddress) {
+				// Its own address is not known to it, but the port is, and an answer to where it is said to be must arrive.
+				check(((InetSocketAddress)sender).getPort() == from.localAddress().getPort(), "sent from " + from.localAddress() + " but said to be from " + said);
+				got.clear();
+				got.put((byte)7).flip();
+				to.send(sender, got);
+				ByteBuffer answer = ByteBuffer.allocateDirect(1500);
+				SocketAddress answerer = null;
+				while (answerer == null) {
+					answer.clear();
+					answerer = from.receive(answer);
+					if (answerer == null) {
+						check(System.nanoTime() < deadline, "no answer arrived at " + from.localAddress() + ", sent to " + said);
+						Thread.sleep(1);
+					}
+				}
+				check(answerer.equals(to.localAddress()), "answered from " + to.localAddress() + " but said to be from " + answerer + " ("
+					+ ((InetSocketAddress)answerer).getAddress().getClass().getSimpleName() + ")");
+				return "seen as " + said;
+			}
+			check(sender.equals(from.localAddress()), "sent from " + from.localAddress() + " but said to be from " + said);
 			return received(nativeReceive, to);
 		} finally {
 			from.dispose();
@@ -313,7 +358,7 @@ public final class Smoke {
 			check(!heard.connected, "connected");
 			check(heard.closed.kind == CloseReason.Kind.CONNECT_FAILED, "closed: " + heard.closed);
 			// Refused, which is not the same as never having heard from the server at all.
-			check(!heard.closed.message.contains("in time"), "closed: " + heard.closed);
+			check(!heard.closed.message.contains("in time"), "closed: " + heard.closed + "; " + server.progress());
 			return heard.closed.message;
 		} finally {
 			client.dispose();
