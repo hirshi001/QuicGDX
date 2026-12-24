@@ -1,6 +1,7 @@
 import com.badlogic.gdx.jnigen.BuildTarget
 import com.badlogic.gdx.jnigen.commons.Architecture
 import com.badlogic.gdx.jnigen.commons.Os
+import com.badlogic.gdx.jnigen.commons.TargetType
 import com.badlogic.gdx.jnigen.gradle.JnigenExtension.ARM
 import com.badlogic.gdx.jnigen.gradle.JnigenExtension.x64
 import com.badlogic.gdx.jnigen.gradle.JnigenExtension.x86
@@ -31,6 +32,9 @@ val nativeLibName = "quicgdx-ngtcp2"
 // The oldest macOS each architecture's library runs on. OpenSSL and the JNI
 // library must agree, or the linker warns about mismatched objects.
 val macMinVersion = mapOf(Architecture.ARM to "11.0", Architecture.x86 to "10.13")
+
+// The oldest iOS the library runs on, for devices and simulators alike. OpenSSL and the JNI library must agree here too.
+val iosMinVersion = "12.0"
 
 dependencies {
     api(libs.jnigen.loader)
@@ -168,8 +172,13 @@ val extractNgtcp2 by tasks.registering(Sync::class) {
     includeEmptyDirs = false
 }
 
+/** Whether a jnigen target is the iOS simulator, which is built apart from iOS devices of the same architecture. */
+fun isIosSimulator(target: BuildTarget) = target.os == Os.IOS && target.targetType == TargetType.SIMULATOR
+
 /** Where [BuildOpenSsl] puts its output for a jnigen target, relative to this module. */
-fun opensslInstallDir(target: BuildTarget) = "build/openssl-libs/${target.targetFolder}"
+fun opensslInstallDir(target: BuildTarget) =
+    // jnigen gives an iOS device and the simulator of the same architecture one folder name.
+    "build/openssl-libs/${target.targetFolder}" + if (isIosSimulator(target)) "-simulator" else ""
 
 /** OpenSSL's Configure arguments for a jnigen target. */
 fun opensslConfigureArgs(target: BuildTarget): List<String> {
@@ -178,6 +187,11 @@ fun opensslConfigureArgs(target: BuildTarget): List<String> {
         Os.MacOsX -> if (target.architecture == Architecture.ARM) "darwin64-arm64-cc" else "darwin64-x86_64-cc"
         Os.Linux -> if (target.architecture == Architecture.ARM) "linux-aarch64" else "linux-x86_64"
         Os.Windows -> "mingw64"
+        Os.IOS -> when {
+            !isIosSimulator(target) -> "ios64-xcrun"
+            target.architecture == Architecture.ARM -> "iossimulator-arm64-xcrun"
+            else -> "iossimulator-x86_64-xcrun"
+        }
         else -> throw GradleException("No OpenSSL configuration for $target")
     }
     // jnigen's cross compilers, such as aarch64-linux-gnu-gcc, build OpenSSL too.
@@ -190,6 +204,9 @@ fun opensslConfigureArgs(target: BuildTarget): List<String> {
         "-fPIC", "-fvisibility=hidden",
     )
     if (target.os == Os.MacOsX) args += "-mmacosx-version-min=${macMinVersion.getValue(target.architecture)}"
+    if (target.os == Os.IOS) {
+        args += (if (isIosSimulator(target)) "-mios-simulator-version-min=" else "-miphoneos-version-min=") + iosMinVersion
+    }
     return args
 }
 
@@ -236,6 +253,9 @@ jnigen {
                 linkerFlags += "-Wl,--exclude-libs,ALL"
             }
             Os.Windows -> libraries += arrayOf("-lws2_32", "-lgdi32", "-lcrypt32", "-ladvapi32", "-luser32")
+            // As on macOS: only the JNI functions are exported from the framework, so that this copy of OpenSSL
+            // stays apart from any other in the app.
+            Os.IOS -> linkerFlags += arrayOf("-Wl,-dead_strip", "-Wl,-exported_symbol,_Java_*")
             else -> {}
         }
 
@@ -250,18 +270,30 @@ jnigen {
     addLinux(x64, x86)
     addLinux(x64, ARM)
     addWindows(x64, x86)
+    // iPhones and iPads, and the simulators of both kinds of Mac. Together they make one framework.
+    addIOS()
+
+    robovm {
+        minIOSVersion = iosMinVersion
+        // The native code finds these by name, which RoboVM cannot see when it decides what to leave out of an app.
+        forceLinkClasses(arrayOf("com.hirshi001.quicgdx.ngtcp2.**"))
+    }
 }
 
 // Each native build needs the ngtcp2 sources and OpenSSL built for its target.
 for (target in jnigen.targets) {
-    val suffix = "${target.os.name}_${target.architecture.displayName}${target.bitness.name}"
+    val suffix = "${target.os.name}_${target.architecture.displayName}${target.bitness.name}" +
+        if (isIosSimulator(target)) "_Simulator" else ""
     val buildOpenssl = tasks.register<BuildOpenSsl>("buildOpenssl$suffix") {
         description = "Builds OpenSSL $opensslVersion static libraries for $target."
         tarball = downloadOpenssl.flatMap { it.destination }
         configureArgs = provider { opensslConfigureArgs(target) }
         installDir = layout.projectDirectory.dir(opensslInstallDir(target))
     }
-    for (jnigenTask in listOf("jnigenBuild$suffix", "jnigenBuildAll${target.os.name}")) {
+    // jnigen builds iOS only as a whole, as its targets end up in one framework.
+    val jnigenTasks = if (target.os == Os.IOS) listOf("jnigenBuildAllIOS")
+        else listOf("jnigenBuild$suffix", "jnigenBuildAll${target.os.name}")
+    for (jnigenTask in jnigenTasks) {
         tasks.named(jnigenTask) {
             dependsOn(extractNgtcp2, buildOpenssl)
         }

@@ -42,6 +42,8 @@ jnigen {
             cppFlags = cppFlags.withMinVersion()
             linkerFlags = linkerFlags.withMinVersion()
         }
+        // Only the JNI functions are exported from the framework.
+        if (os == Os.IOS) linkerFlags += arrayOf("-Wl,-dead_strip", "-Wl,-exported_symbol,_Java_*")
     }
 
     addMac(x64, ARM)
@@ -49,6 +51,14 @@ jnigen {
     addLinux(x64, x86)
     addLinux(x64, ARM)
     addWindows(x64, x86)
+    // iPhones and iPads, and the simulators of both kinds of Mac. Together they make one framework.
+    addIOS()
+
+    robovm {
+        // As for the ngtcp2 module's library.
+        minIOSVersion = "12.0"
+        forceLinkClasses(arrayOf("com.hirshi001.quicgdx.transport.NativeUdp"))
+    }
 }
 
 tasks.test {
