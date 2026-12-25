@@ -1,3 +1,4 @@
+import com.badlogic.gdx.jnigen.commons.AndroidABI
 import com.badlogic.gdx.jnigen.commons.Architecture
 import com.badlogic.gdx.jnigen.commons.Os
 import com.badlogic.gdx.jnigen.gradle.JnigenExtension.ARM
@@ -45,6 +46,14 @@ jnigen {
             cppFlags = cppFlags.withMinVersion()
             linkerFlags = linkerFlags.withMinVersion()
         }
+        if (os == Os.Android) {
+            // As for the ngtcp2 module's library: Android 5.0 and later, with the C++ library inside and kept to itself,
+            // and without debugging symbols.
+            linkerFlags += "-Wl,--exclude-libs,ALL"
+            androidApplicationMk += arrayOf(
+                "APP_PLATFORM := android-21", "APP_STL := c++_static", "APP_STRIP_MODE := --strip-unneeded",
+            )
+        }
         // Only the JNI functions are exported from the framework.
         if (os == Os.IOS) linkerFlags += arrayOf("-Wl,-dead_strip", "-Wl,-exported_symbol,_Java_*")
     }
@@ -54,6 +63,9 @@ jnigen {
     addLinux(x64, x86)
     addLinux(x64, ARM)
     addWindows(x64, x86)
+    addAndroid(AndroidABI.ABI_ARM64_V8A)
+    addAndroid(AndroidABI.ABI_ARMEABI_V7A)
+    addAndroid(AndroidABI.ABI_x86_64)
     // iPhones and iPads, and the simulators of both kinds of Mac. Together they make one framework.
     addIOS()
 

@@ -15,6 +15,7 @@ val javaRelease = mapOf(
     "teavm" to 11,
     "server" to 17,
     "netty" to 17,
+    "smoke" to 8,
     "examples" to 17,
 )
 

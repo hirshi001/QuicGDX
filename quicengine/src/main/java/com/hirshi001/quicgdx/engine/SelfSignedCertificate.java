@@ -2,7 +2,6 @@ package com.hirshi001.quicgdx.engine;
 
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Base64;
 
 import com.badlogic.gdx.utils.GdxRuntimeException;
 import com.hirshi001.quicgdx.ngtcp2.NativeTls;
@@ -44,7 +43,29 @@ public final class SelfSignedCertificate {
 		for (String line : certificatePem.split("\n")) {
 			if (!line.startsWith("-----")) base64.append(line.trim());
 		}
-		return Base64.getDecoder().decode(base64.toString());
+		return decodeBase64(base64);
+	}
+
+	/** Decodes Base64. Java's own decoder is missing from Android before 8.0. */
+	static byte[] decodeBase64 (CharSequence text) {
+		int length = text.length();
+		while (length > 0 && text.charAt(length - 1) == '=')
+			length--;
+		byte[] out = new byte[length * 3 / 4];
+		int bits = 0, count = 0, at = 0;
+		for (int i = 0; i < length; i++) {
+			char c = text.charAt(i);
+			int value = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26
+				: c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
+			if (value < 0) throw new IllegalArgumentException("Not Base64: '" + c + "'");
+			bits = bits << 6 | value;
+			count += 6;
+			if (count >= 8) {
+				count -= 8;
+				out[at++] = (byte)(bits >> count);
+			}
+		}
+		return out;
 	}
 
 	/** The SHA-256 hash of the certificate, which is what clients are given to recognise it by. */

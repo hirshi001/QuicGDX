@@ -1,4 +1,5 @@
 import com.badlogic.gdx.jnigen.BuildTarget
+import com.badlogic.gdx.jnigen.commons.AndroidABI
 import com.badlogic.gdx.jnigen.commons.Architecture
 import com.badlogic.gdx.jnigen.commons.Os
 import com.badlogic.gdx.jnigen.commons.TargetType
@@ -36,6 +37,8 @@ val nativeLibName = "quicgdx-ngtcp2"
 // library must agree, or the linker warns about mismatched objects.
 val macMinVersion = mapOf(Architecture.ARM to "11.0", Architecture.x86 to "10.13")
 
+// The oldest Android the libraries run on (5.0), which is also the oldest that libGDX and current NDKs support.
+val androidMinApi = 21
 // The oldest iOS the library runs on, for devices and simulators alike. OpenSSL and the JNI library must agree here too.
 val iosMinVersion = "12.0"
 
@@ -100,6 +103,18 @@ abstract class BuildOpenSsl @Inject constructor(private val execOperations: Exec
     @get:Input
     abstract val configureArgs: ListProperty<String>
 
+    /** The Android NDK's directory, for an Android target. Its compilers do the building. */
+    @get:Internal
+    abstract val ndkDir: Property<String>
+
+    /** Which NDK that is: another one's compilers build another library. */
+    @get:Input
+    @get:Optional
+    val ndkRevision: Provider<String> = ndkDir.map { dir ->
+        File(dir, "source.properties").takeIf { it.isFile }?.readLines()
+            ?.firstOrNull { it.startsWith("Pkg.Revision") }?.substringAfter('=')?.trim() ?: "unknown"
+    }
+
     // A build for the same target differs between hosts, which use different compilers.
     @get:Input
     val host: String = System.getProperty("os.name") + "/" + System.getProperty("os.arch")
@@ -141,6 +156,14 @@ abstract class BuildOpenSsl @Inject constructor(private val execOperations: Exec
             execOperations.exec {
                 this.workingDir = workingDir
                 commandLine(command)
+                if (ndkDir.isPresent) {
+                    // OpenSSL finds the NDK by this name, and its compilers on the path.
+                    val ndk = File(ndkDir.get())
+                    val toolchain = ndk.resolve("toolchains/llvm/prebuilt").listFiles { file -> file.isDirectory }?.firstOrNull()
+                        ?: throw GradleException("No compilers in the Android NDK at $ndk")
+                    environment("ANDROID_NDK_ROOT", ndk.absolutePath)
+                    environment("PATH", toolchain.resolve("bin").absolutePath + File.pathSeparator + System.getenv("PATH"))
+                }
                 standardOutput = output
                 errorOutput = output
                 isIgnoreExitValue = true
@@ -180,8 +203,18 @@ fun isIosSimulator(target: BuildTarget) = target.os == Os.IOS && target.targetTy
 
 /** Where [BuildOpenSsl] puts its output for a jnigen target, relative to this module. */
 fun opensslInstallDir(target: BuildTarget) =
+    // Every Android target has the same folder name in jnigen, whatever it is built for.
+    if (target.os == Os.Android) "build/openssl-libs/android-${target.targetAndroidABI.abiString}"
     // jnigen gives an iOS device and the simulator of the same architecture one folder name.
-    "build/openssl-libs/${target.targetFolder}" + if (isIosSimulator(target)) "-simulator" else ""
+    else "build/openssl-libs/${target.targetFolder}" + if (isIosSimulator(target)) "-simulator" else ""
+
+/**
+ * Where the Android NDK is, or null if the environment does not say. NDK_HOME is the name jnigen goes by; the others are
+ * in common use.
+ */
+fun androidNdkDir(): String? =
+    listOf("NDK_HOME", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK_LATEST_HOME")
+        .firstNotNullOfOrNull { name -> System.getenv(name)?.takeIf { it.isNotEmpty() } }
 
 /** OpenSSL's Configure arguments for a jnigen target. */
 fun opensslConfigureArgs(target: BuildTarget): List<String> {
@@ -190,6 +223,13 @@ fun opensslConfigureArgs(target: BuildTarget): List<String> {
         Os.MacOsX -> if (target.architecture == Architecture.ARM) "darwin64-arm64-cc" else "darwin64-x86_64-cc"
         Os.Linux -> if (target.architecture == Architecture.ARM) "linux-aarch64" else "linux-x86_64"
         Os.Windows -> "mingw64"
+        Os.Android -> when (target.targetAndroidABI) {
+            AndroidABI.ABI_ARM64_V8A -> "android-arm64"
+            AndroidABI.ABI_ARMEABI_V7A -> "android-arm"
+            AndroidABI.ABI_x86_64 -> "android-x86_64"
+            AndroidABI.ABI_x86 -> "android-x86"
+            else -> throw GradleException("No OpenSSL configuration for $target")
+        }
         Os.IOS -> when {
             !isIosSimulator(target) -> "ios64-xcrun"
             target.architecture == Architecture.ARM -> "iossimulator-arm64-xcrun"
@@ -197,6 +237,7 @@ fun opensslConfigureArgs(target: BuildTarget): List<String> {
         }
         else -> throw GradleException("No OpenSSL configuration for $target")
     }
+    if (target.os == Os.Android) args += "-D__ANDROID_API__=$androidMinApi"
     // jnigen's cross compilers, such as aarch64-linux-gnu-gcc, build OpenSSL too.
     if (target.compilerPrefix.isNotEmpty()) args += "--cross-compile-prefix=${target.compilerPrefix}"
     args += listOf(
@@ -256,6 +297,16 @@ jnigen {
                 linkerFlags += "-Wl,--exclude-libs,ALL"
             }
             Os.Windows -> libraries += arrayOf("-lws2_32", "-lgdi32", "-lcrypt32", "-ladvapi32", "-luser32")
+            Os.Android -> {
+                // As on Linux: keep the symbols of the static libraries private.
+                linkerFlags += "-Wl,--exclude-libs,ALL"
+                // jnigen's template is for an Android no NDK builds for any longer, and names no C++ library, which
+                // the native code here needs. Its copy goes inside the library, so that no second file has to ship.
+                // It also leaves debugging symbols in, which make the library several times the size.
+                androidApplicationMk += arrayOf(
+                    "APP_PLATFORM := android-$androidMinApi", "APP_STL := c++_static", "APP_STRIP_MODE := --strip-unneeded",
+                )
+            }
             // As on macOS: only the JNI functions are exported from the framework, so that this copy of OpenSSL
             // stays apart from any other in the app.
             Os.IOS -> linkerFlags += arrayOf("-Wl,-dead_strip", "-Wl,-exported_symbol,_Java_*")
@@ -273,6 +324,10 @@ jnigen {
     addLinux(x64, x86)
     addLinux(x64, ARM)
     addWindows(x64, x86)
+    // What phones and tablets run, and what emulators on Intel machines do. 32-bit x86 is all but gone, and left out.
+    addAndroid(AndroidABI.ABI_ARM64_V8A)
+    addAndroid(AndroidABI.ABI_ARMEABI_V7A)
+    addAndroid(AndroidABI.ABI_x86_64)
     // iPhones and iPads, and the simulators of both kinds of Mac. Together they make one framework.
     addIOS()
 
@@ -285,13 +340,20 @@ jnigen {
 
 // Each native build needs the ngtcp2 sources and OpenSSL built for its target.
 for (target in jnigen.targets) {
-    val suffix = "${target.os.name}_${target.architecture.displayName}${target.bitness.name}" +
-        if (isIosSimulator(target)) "_Simulator" else ""
+    val android = target.os == Os.Android
+    val suffix = if (android) "${target.os.name}_${target.targetAndroidABI.abiString}"
+        else "${target.os.name}_${target.architecture.displayName}${target.bitness.name}" +
+            if (isIosSimulator(target)) "_Simulator" else ""
     val buildOpenssl = tasks.register<BuildOpenSsl>("buildOpenssl$suffix") {
         description = "Builds OpenSSL $opensslVersion static libraries for $target."
         tarball = downloadOpenssl.flatMap { it.destination }
         configureArgs = provider { opensslConfigureArgs(target) }
         installDir = layout.projectDirectory.dir(opensslInstallDir(target))
+        if (android) {
+            ndkDir = provider {
+                androidNdkDir() ?: throw GradleException("Set NDK_HOME to the Android NDK's directory to build for Android.")
+            }
+        }
     }
     // jnigen builds iOS only as a whole, as its targets end up in one framework.
     val jnigenTasks = if (target.os == Os.IOS) listOf("jnigenBuildAllIOS")

@@ -31,5 +31,7 @@ include("gwt")
 include("teavm")
 // Runs servers and clients on Netty event loops. Optional: nothing else depends on it.
 include("netty")
+// Tries the client stack on a platform that cannot run the unit tests. Not published.
+include("smoke")
 // Small programs showing the library in use. Not published.
 include("examples")
