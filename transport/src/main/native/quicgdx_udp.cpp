@@ -16,6 +16,10 @@ int qg_udp_recv_batch(int, const QgUdpSlot *, int, uint8_t *) { return QG_UDP_ER
 #define _GNU_SOURCE
 #endif
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 #include <errno.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -23,7 +27,11 @@ int qg_udp_recv_batch(int, const QgUdpSlot *, int, uint8_t *) { return QG_UDP_ER
 #include <sys/uio.h>
 
 int qg_udp_support() {
-#if defined(__linux__)
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    // The socket's descriptor is read out of the Java runtime's own classes, and iOS has another runtime than the
+    // ones that has been tried with. Java does the receiving there.
+    return 0;
+#elif defined(__linux__)
     return 2;
 #else
     return 1;
@@ -72,6 +80,9 @@ bool nothing_waiting(int error) {
 } // namespace
 
 int qg_udp_fd(JNIEnv *env, jobject channel) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    return QG_UDP_ERR_UNSUPPORTED;
+#endif
     if (channel == nullptr) return QG_UDP_ERR_ARGUMENT;
     jint fd = -1;
     // OpenJDK's channel keeps the number itself, as well as inside a FileDescriptor.

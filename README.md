@@ -17,7 +17,7 @@ Not released yet (`0.1.0-SNAPSHOT`).
 | Desktop | Works. Built and tested on macOS arm64 only. |
 | Browsers | Works with GWT and TeaVM. Tested in Chrome only. |
 | Android | Native libraries for Android 5.0 and later. Tried on emulators only: see [Android](#android). |
-| iOS | Not supported yet. |
+| iOS | Natives build for devices and simulators. Not yet run on either. |
 
 ## Modules
 
@@ -272,6 +272,26 @@ this project's C++ code (`ngtcp2/src/main/native`) into one library using
 ```
 
 Needs a C/C++ compiler, `perl` and `make`. For Android, see [Android](#android).
+
+### iOS
+
+```sh
+./gradlew jnigenBuildAllIOS jnigenPackageAllIOS   # both native modules
+scripts/check-ios-natives.sh                      # architectures, exports, jar contents
+```
+
+Needs a Mac with Xcode. Each module gets a `-natives-ios.jar` holding an
+xcframework (arm64 devices, arm64 and x86_64 simulators, iOS 12.0 or later)
+and the `robovm.xml` that makes RoboVM link it.
+
+- Put `quicgdx-ngtcp2-natives-ios.jar` on the iOS project's classpath, as
+  with libGDX's own natives. The transport's jar is optional: datagrams are
+  received through Java on iOS.
+- Connecting to a device on the local network makes iOS ask the user for
+  permission. Set `NSLocalNetworkUsageDescription` in `Info.plist`.
+- If the runtime's certificate authorities cannot be read, connect with
+  `serverCertificateHashes`, or set `trustedCertificates`.
+- Only the build is checked. Nothing has been run on a device or simulator.
 
 ## Building
 

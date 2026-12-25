@@ -2,10 +2,14 @@ import com.badlogic.gdx.jnigen.BuildTarget
 import com.badlogic.gdx.jnigen.commons.AndroidABI
 import com.badlogic.gdx.jnigen.commons.Architecture
 import com.badlogic.gdx.jnigen.commons.Os
+import com.badlogic.gdx.jnigen.commons.TargetType
 import com.badlogic.gdx.jnigen.gradle.JnigenExtension.ARM
 import com.badlogic.gdx.jnigen.gradle.JnigenExtension.x64
 import com.badlogic.gdx.jnigen.gradle.JnigenExtension.x86
 import java.io.FileOutputStream
+import java.nio.file.FileSystems
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import javax.inject.Inject
 
@@ -35,6 +39,8 @@ val macMinVersion = mapOf(Architecture.ARM to "11.0", Architecture.x86 to "10.13
 
 // The oldest Android the libraries run on (5.0), which is also the oldest that libGDX and current NDKs support.
 val androidMinApi = 21
+// The oldest iOS the library runs on, for devices and simulators alike. OpenSSL and the JNI library must agree here too.
+val iosMinVersion = "12.0"
 
 dependencies {
     api(libs.jnigen.loader)
@@ -192,11 +198,15 @@ val extractNgtcp2 by tasks.registering(Sync::class) {
     includeEmptyDirs = false
 }
 
+/** Whether a jnigen target is the iOS simulator, which is built apart from iOS devices of the same architecture. */
+fun isIosSimulator(target: BuildTarget) = target.os == Os.IOS && target.targetType == TargetType.SIMULATOR
+
 /** Where [BuildOpenSsl] puts its output for a jnigen target, relative to this module. */
 fun opensslInstallDir(target: BuildTarget) =
     // Every Android target has the same folder name in jnigen, whatever it is built for.
     if (target.os == Os.Android) "build/openssl-libs/android-${target.targetAndroidABI.abiString}"
-    else "build/openssl-libs/${target.targetFolder}"
+    // jnigen gives an iOS device and the simulator of the same architecture one folder name.
+    else "build/openssl-libs/${target.targetFolder}" + if (isIosSimulator(target)) "-simulator" else ""
 
 /**
  * Where the Android NDK is, or null if the environment does not say. NDK_HOME is the name jnigen goes by; the others are
@@ -220,6 +230,11 @@ fun opensslConfigureArgs(target: BuildTarget): List<String> {
             AndroidABI.ABI_x86 -> "android-x86"
             else -> throw GradleException("No OpenSSL configuration for $target")
         }
+        Os.IOS -> when {
+            !isIosSimulator(target) -> "ios64-xcrun"
+            target.architecture == Architecture.ARM -> "iossimulator-arm64-xcrun"
+            else -> "iossimulator-x86_64-xcrun"
+        }
         else -> throw GradleException("No OpenSSL configuration for $target")
     }
     if (target.os == Os.Android) args += "-D__ANDROID_API__=$androidMinApi"
@@ -233,6 +248,9 @@ fun opensslConfigureArgs(target: BuildTarget): List<String> {
         "-fPIC", "-fvisibility=hidden",
     )
     if (target.os == Os.MacOsX) args += "-mmacosx-version-min=${macMinVersion.getValue(target.architecture)}"
+    if (target.os == Os.IOS) {
+        args += (if (isIosSimulator(target)) "-mios-simulator-version-min=" else "-miphoneos-version-min=") + iosMinVersion
+    }
     return args
 }
 
@@ -289,6 +307,9 @@ jnigen {
                     "APP_PLATFORM := android-$androidMinApi", "APP_STL := c++_static", "APP_STRIP_MODE := --strip-unneeded",
                 )
             }
+            // As on macOS: only the JNI functions are exported from the framework, so that this copy of OpenSSL
+            // stays apart from any other in the app.
+            Os.IOS -> linkerFlags += arrayOf("-Wl,-dead_strip", "-Wl,-exported_symbol,_Java_*")
             else -> {}
         }
 
@@ -307,13 +328,22 @@ jnigen {
     addAndroid(AndroidABI.ABI_ARM64_V8A)
     addAndroid(AndroidABI.ABI_ARMEABI_V7A)
     addAndroid(AndroidABI.ABI_x86_64)
+    // iPhones and iPads, and the simulators of both kinds of Mac. Together they make one framework.
+    addIOS()
+
+    robovm {
+        minIOSVersion = iosMinVersion
+        // The native code finds these by name, which RoboVM cannot see when it decides what to leave out of an app.
+        forceLinkClasses(arrayOf("com.hirshi001.quicgdx.ngtcp2.**"))
+    }
 }
 
 // Each native build needs the ngtcp2 sources and OpenSSL built for its target.
 for (target in jnigen.targets) {
     val android = target.os == Os.Android
     val suffix = if (android) "${target.os.name}_${target.targetAndroidABI.abiString}"
-        else "${target.os.name}_${target.architecture.displayName}${target.bitness.name}"
+        else "${target.os.name}_${target.architecture.displayName}${target.bitness.name}" +
+            if (isIosSimulator(target)) "_Simulator" else ""
     val buildOpenssl = tasks.register<BuildOpenSsl>("buildOpenssl$suffix") {
         description = "Builds OpenSSL $opensslVersion static libraries for $target."
         tarball = downloadOpenssl.flatMap { it.destination }
@@ -325,7 +355,10 @@ for (target in jnigen.targets) {
             }
         }
     }
-    for (jnigenTask in listOf("jnigenBuild$suffix", "jnigenBuildAll${target.os.name}")) {
+    // jnigen builds iOS only as a whole, as its targets end up in one framework.
+    val jnigenTasks = if (target.os == Os.IOS) listOf("jnigenBuildAllIOS")
+        else listOf("jnigenBuild$suffix", "jnigenBuildAll${target.os.name}")
+    for (jnigenTask in jnigenTasks) {
         tasks.named(jnigenTask) {
             dependsOn(extractNgtcp2, buildOpenssl)
         }
@@ -355,8 +388,14 @@ tasks.matching { it.name.startsWith("jnigenPackage") }.configureEach {
             from(noticeFiles)
             into(staging.resolve("META-INF"))
         }
+        // Written into the jar in place. Ant's zip task cannot update the iOS jar, whose entries jnigen names oddly.
         nativesJars.get().asFile.listFiles { file -> file.name.endsWith(".jar") }?.forEach { jar ->
-            ant.invokeMethod("zip", mapOf("destfile" to jar, "basedir" to staging, "update" to true))
+            FileSystems.newFileSystem(jar.toPath(), null as ClassLoader?).use { zip ->
+                Files.createDirectories(zip.getPath("META-INF"))
+                staging.resolve("META-INF").listFiles()?.forEach { notice ->
+                    Files.copy(notice.toPath(), zip.getPath("META-INF", notice.name), StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
         }
     }
 }
