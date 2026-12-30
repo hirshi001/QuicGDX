@@ -177,7 +177,9 @@ class ShardedQuicServerTest {
 			options.serverCertificateHashes = new byte[][] {certificate.sha256()};
 			connections.add(client.connect(options, side));
 		}
-		await( () -> clientSides.stream().allMatch(side -> side.connected) && accepted.size() == CLIENTS);
+		// The acceptor hears of a connection just before the server counts it, on another thread than this one.
+		await( () -> clientSides.stream().allMatch(side -> side.connected) && accepted.size() == CLIENTS
+			&& server.connectionCount() == CLIENTS);
 	}
 
 	/** Runs the clients, which unlike the server need it, until the condition holds. */
