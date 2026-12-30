@@ -206,12 +206,15 @@ class UdpTransportTest {
 		receiver.await(50_000_000L);
 		assertTrue(System.nanoTime() - start >= 40_000_000L, "did not wait");
 
-		// Less than can be slept for is not waited for at all, and nor is no time.
+		// Less than can be slept for is not waited for at all, and nor is no time. The first call of each kind is left
+		// out of the timing, and the bound is loose: a busy machine in CI has taken over 20 ms for these three.
+		receiver.await(100_000L);
+		receiver.await(0);
 		start = System.nanoTime();
 		receiver.await(100_000L);
 		receiver.await(0);
 		receiver.await(-5);
-		assertTrue(System.nanoTime() - start < 20_000_000L);
+		assertTrue(System.nanoTime() - start < 200_000_000L, "waited for no time at all");
 
 		sender.send(receiver.localAddress(), bytes(9));
 		start = System.nanoTime();
