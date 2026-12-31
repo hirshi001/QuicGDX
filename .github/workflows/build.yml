@@ -25,13 +25,17 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    # GitHub often has no Mac to give, and cancels the job after a quarter of an hour. That should not make a run that
+    # is otherwise sound look failed.
+    continue-on-error: ${{ matrix.optional || false }}
     strategy:
       fail-fast: false
       matrix:
-        # macOS on everything but pull requests: see the schedule above.
+        # macOS on everything but pull requests: see the schedule above. Both kinds of Mac, as the Intel ones are
+        # easier to come by and nothing else tests macOS on x64.
         include: >-
           ${{ fromJSON(github.event_name != 'pull_request'
-          && '[{"name":"Linux x64","os":"ubuntu-latest"},{"name":"Linux arm64","os":"ubuntu-24.04-arm"},{"name":"macOS arm64","os":"macos-latest"}]'
+          && '[{"name":"Linux x64","os":"ubuntu-latest"},{"name":"Linux arm64","os":"ubuntu-24.04-arm"},{"name":"macOS arm64","os":"macos-latest","optional":true},{"name":"macOS x64","os":"macos-15-intel","optional":true}]'
           || '[{"name":"Linux x64","os":"ubuntu-latest"},{"name":"Linux arm64","os":"ubuntu-24.04-arm"}]') }}
     steps:
       - uses: actions/checkout@v4
@@ -250,6 +254,7 @@ jobs:
     name: iOS natives
     needs: build
     if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    continue-on-error: true
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
